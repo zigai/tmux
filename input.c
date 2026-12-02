@@ -2751,6 +2751,68 @@ not_recognized:
 	return (0);
 }
 
+#ifdef ENABLE_IMAGES
+/*
+ * If a DCS tmux passthrough payload consists only of Kitty graphics APC
+ * sequences (\033_G...\033\\), feed them into tmux's own Kitty parser instead
+ * of forwarding them raw to the outer terminal.
+ */
+static int
+input_passthrough_kitty(struct input_ctx *ictx, const u_char *buf, size_t len)
+{
+	struct screen_write_ctx	*sctx = &ictx->ctx;
+	struct window_pane	*wp = ictx->wp;
+	u_char			*u;
+	size_t			 i, ulen = 0, pos = 0, end;
+
+	if (wp == NULL || len < 5)
+		return (0);
+
+	u = xmalloc(len);
+	for (i = 0; i < len; i++) {
+		u[ulen++] = buf[i];
+		if (buf[i] == '\033' && i + 1 < len && buf[i + 1] == '\033')
+			i++;
+	}
+
+	/* Verify the whole payload is one or more \033_G...\033\\ frames. */
+	if (ulen < 5 || u[0] != '\033' || u[1] != '_' || u[2] != 'G') {
+		free(u);
+		return (0);
+	}
+	while (pos < ulen) {
+		if (ulen - pos < 5 || u[pos] != '\033' || u[pos + 1] != '_' ||
+		    u[pos + 2] != 'G') {
+			free(u);
+			return (0);
+		}
+		end = pos + 3;
+		while (end + 1 < ulen &&
+		    !(u[end] == '\033' && u[end + 1] == '\\'))
+			end++;
+		if (end + 1 >= ulen) {
+			free(u);
+			return (0);
+		}
+		pos = end + 2;
+	}
+
+	pos = 0;
+	while (pos < ulen) {
+		end = pos + 3;
+		while (end + 1 < ulen &&
+		    !(u[end] == '\033' && u[end + 1] == '\\'))
+			end++;
+		kitty_parse_input(ictx, wp, sctx, ictx->cell.cell.bg,
+		    &ictx->kitty_state, u + pos + 2, end - (pos + 2));
+		pos = end + 2;
+	}
+
+	free(u);
+	return (1);
+}
+#endif
+
 /* DCS terminator (ST) received. */
 static int
 input_dcs_dispatch(struct input_ctx *ictx)
@@ -2812,6 +2874,11 @@ input_dcs_dispatch(struct input_ctx *ictx)
 	log_debug("%s: \"%s\"", __func__, buf);
 
 	if (len >= prefixlen && strncmp(buf, prefix, prefixlen) == 0) {
+#ifdef ENABLE_IMAGES
+		if (input_passthrough_kitty(ictx, buf + prefixlen,
+		    len - prefixlen))
+			return (0);
+#endif
 		screen_write_rawstring(sctx, buf + prefixlen, len - prefixlen,
 		    allow_passthrough == 2);
 	}
