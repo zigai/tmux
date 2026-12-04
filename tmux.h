@@ -3833,6 +3833,7 @@ void		 window_fire_pane_moved(struct window_pane *, struct window *,
 		     int, struct window *, int);
 void		 window_update_focus(struct window *);
 void		 window_pane_update_focus(struct window_pane *);
+void		 window_redraw_active_style(struct window_pane *);
 void		 window_redraw_active_switch(struct window *,
 		     struct window_pane *);
 struct window_pane *window_add_pane(struct window *, struct window_pane *,
@@ -3938,6 +3939,8 @@ int		 window_pane_is_floating(struct window_pane *);
 int		 window_pane_is_floating_with_hidden(struct window_pane *);
 void		 window_redraw_floating_pane(struct window_pane *, int, int,
 		     int, int);
+void		 window_redraw_new_floating_pane(struct window_pane *);
+void		 window_redraw_removed_floating_pane(struct window_pane *);
 
 /* window-border.c */
 void		 window_set_fill_cells(struct window *);

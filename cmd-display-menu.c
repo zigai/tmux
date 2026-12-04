@@ -465,6 +465,7 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 	u_int			 px, py, sx, sy, count = args_count(args);
 	struct args_value	*av;
 	long long		 ll;
+	int			 unzoomed;
 
 	if (args_has(args, 'C')) {
 		if (w->modal != NULL)
@@ -528,7 +529,7 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 		lg.yoff++;
 	}
 
-	window_push_zoom(w, 0, 1);
+	unzoomed = window_push_zoom(w, 0, 1);
 	lc = layout_floating_pane(w, wp, &lg);
 	if (lc == NULL) {
 		window_pop_zoom(w);
@@ -619,7 +620,10 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 	}
 
 	new_wp->wait_item = item;
-	server_redraw_session(s);
+	if (unzoomed)
+		server_redraw_session(s);
+	else
+		window_redraw_new_floating_pane(new_wp);
 	if (sc.argv != NULL)
 		cmd_free_argv(sc.argc, sc.argv);
 	environ_free(sc.environ);

@@ -66,6 +66,7 @@ cmd_resize_pane_exec(struct cmd *self, struct cmdq_item *item)
 	const char		 flags[4] = { 'U', 'D', 'L', 'R' };
 	char			*cause = NULL, flag;
 	int			 adjust, x, y, status, opposite = 0;
+	int			 floating, oxoff, oyoff, osx, osy;
 	long unsigned		 i;
 	struct grid		*gd = wp->base.grid;
 
@@ -92,9 +93,14 @@ cmd_resize_pane_exec(struct cmd *self, struct cmdq_item *item)
 		server_redraw_window(w);
 		return (CMD_RETURN_NORMAL);
 	}
-	if (!window_pane_is_floating(wp))
+	floating = window_pane_is_floating(wp);
+	if (!floating)
 		server_unzoom_window(w);
 	lc = wp->layout_cell; /* may have been replaced by unzoom */
+	oxoff = wp->xoff;
+	oyoff = wp->yoff;
+	osx = wp->sx;
+	osy = wp->sy;
 
 	if (args_has(args, 'x')) {
 		x = args_percentage(args, 'x', 0, PANE_MAXIMUM, w->sx, &cause);
@@ -186,7 +192,11 @@ cmd_resize_pane_exec(struct cmd *self, struct cmdq_item *item)
 		layout_fix_offsets(w);
 	layout_fix_panes(w, NULL);
 	events_fire_window("window-layout-changed", w);
-	server_redraw_window(w);
+	if (floating) {
+		window_redraw_floating_pane(wp, oxoff, oyoff, osx, osy);
+		server_redraw_window_borders(w);
+	} else
+		server_redraw_window(w);
 
 	return (CMD_RETURN_NORMAL);
 }

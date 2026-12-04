@@ -175,6 +175,12 @@ cmd_split_window_exec(struct cmd *self, struct cmdq_item *item)
 	}
 
 	if (flags & SPAWN_FLOATING) {
+		/*
+		 * Adding the floating pane may unzoom the window, which changes
+		 * the geometry of every pane.
+		 */
+		if (w->flags & WINDOW_ZOOMED)
+			server_redraw_window(w);
 		lc = layout_get_floating_cell(item, args, lines, w, wp, flags,
 		    &cause);
 	} else
@@ -291,8 +297,14 @@ cmd_split_window_exec(struct cmd *self, struct cmdq_item *item)
 		cmd_find_from_winlink_pane(current, wl, new_wp, 0);
 
 	window_pop_zoom(w);
-	server_redraw_window(w);
-	server_redraw_session(s);
+	if (is_floating &&
+	    (~flags & SPAWN_SPLIT) &&
+	    (~w->flags & WINDOW_ZOOMED))
+		window_redraw_new_floating_pane(new_wp);
+	else {
+		server_redraw_window(w);
+		server_redraw_session(s);
+	}
 
 	if (args_has(args, 'M') && is_floating) {
 		tc->tty.mouse_last_pane = new_wp->id;

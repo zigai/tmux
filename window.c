@@ -810,40 +810,46 @@ window_pane_get_palette(struct window_pane *wp, int c)
 	return (colour_palette_get(&wp->palette, c));
 }
 
+/*
+ * Redraw a pane if its active and inactive styles or palettes are different,
+ * because it is becoming active or inactive.
+ */
 void
-window_redraw_active_switch(struct window *w, struct window_pane *wp)
+window_redraw_active_style(struct window_pane *wp)
 {
 	struct grid_cell	*gc1, *gc2;
 	int			 c1, c2;
 
+	gc1 = &wp->cached_gc;
+	gc2 = &wp->cached_active_gc;
+	if (!grid_cells_look_equal(gc1, gc2))
+		wp->flags |= PANE_REDRAW;
+	else if (wp->cached_dim != wp->cached_active_dim)
+		wp->flags |= PANE_REDRAW;
+	else {
+		c1 = window_pane_get_palette(wp, gc1->fg);
+		c2 = window_pane_get_palette(wp, gc2->fg);
+		if (c1 != c2)
+			wp->flags |= PANE_REDRAW;
+		else {
+			c1 = window_pane_get_palette(wp, gc1->bg);
+			c2 = window_pane_get_palette(wp, gc2->bg);
+			if (c1 != c2)
+				wp->flags |= PANE_REDRAW;
+		}
+	}
+}
+
+void
+window_redraw_active_switch(struct window *w, struct window_pane *wp)
+{
 	if (w->modal != NULL && wp != w->modal)
 		return;
 	if (wp == w->active)
 		return;
 
 	for (;;) {
-		/*
-		 * If the active and inactive styles or palettes are different,
-		 * need to redraw the panes.
-		 */
-		gc1 = &wp->cached_gc;
-		gc2 = &wp->cached_active_gc;
-		if (!grid_cells_look_equal(gc1, gc2))
-			wp->flags |= PANE_REDRAW;
-		else if (wp->cached_dim != wp->cached_active_dim)
-			wp->flags |= PANE_REDRAW;
-		else {
-			c1 = window_pane_get_palette(wp, gc1->fg);
-			c2 = window_pane_get_palette(wp, gc2->fg);
-			if (c1 != c2)
-				wp->flags |= PANE_REDRAW;
-			else {
-				c1 = window_pane_get_palette(wp, gc1->bg);
-				c2 = window_pane_get_palette(wp, gc2->bg);
-				if (c1 != c2)
-					wp->flags |= PANE_REDRAW;
-			}
-		}
+		window_redraw_active_style(wp);
 		if (wp == w->active)
 			break;
 
@@ -3076,5 +3082,35 @@ window_redraw_floating_pane(struct window_pane *wp, int oxoff, int oyoff,
 {
 	window_damage_floating_pane(wp, oxoff, oyoff, osx, osy);
 	window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx, wp->sy);
+	server_status_window(wp->window);
+}
+
+/*
+ * Redraw a floating pane added to a window without changing the rest of the
+ * layout. Only its own area, the borders and the style of the last active pane
+ * need to be redrawn.
+ */
+void
+window_redraw_new_floating_pane(struct window_pane *wp)
+{
+	struct window		*w = wp->window;
+	struct window_pane	*lastwp = TAILQ_FIRST(&w->last_panes);
+
+	if (wp == w->active && lastwp != NULL)
+		window_redraw_active_style(lastwp);
+	window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx, wp->sy);
+	server_redraw_window_borders(w);
+	server_status_window(w);
+}
+
+/*
+ * Report damage for a floating pane's area before it is removed, so whatever
+ * it covered is redrawn.
+ */
+void
+window_redraw_removed_floating_pane(struct window_pane *wp)
+{
+	window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx, wp->sy);
+	server_redraw_window_borders(wp->window);
 	server_status_window(wp->window);
 }
