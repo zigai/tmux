@@ -4577,7 +4577,7 @@ format_quote_shell_single(const char *s)
 }
 
 /* Quote #s in string. */
-static char *
+char *
 format_quote_style(const char *s)
 {
 	const char	*cp;

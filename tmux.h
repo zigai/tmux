@@ -70,6 +70,7 @@ struct mouse_event;
 struct options;
 struct options_array_item;
 struct options_entry;
+struct popup_attach;
 struct prompt;
 struct window_pane_prompt;
 struct redraw_damage;
@@ -1472,6 +1473,8 @@ struct window_pane {
 
 	struct visible_ranges r;
 
+	struct popup_attach *popup_attach;
+
 	TAILQ_ENTRY(window_pane) entry;  /* link in list of all panes */
 	TAILQ_ENTRY(window_pane) sentry; /* link in list of last visited */
         TAILQ_ENTRY(window_pane) zentry; /* z-index link in list of all panes */
@@ -2795,6 +2798,7 @@ char		*format_single(struct cmdq_item *, const char *,
 char		*format_single_from_state(struct cmdq_item *, const char *,
 		    struct client *, struct cmd_find_state *);
 char		*format_single_from_target(struct cmdq_item *, const char *);
+char		*format_quote_style(const char *);
 struct format_tree *format_create_defaults(struct cmdq_item *, struct client *,
 		     struct session *, struct winlink *, struct window_pane *);
 struct format_tree *format_create_from_state(struct cmdq_item *,
@@ -4315,6 +4319,17 @@ void		 style_ranges_free(struct style_ranges *);
 struct style_range *style_ranges_get_range(struct style_ranges *, u_int);
 struct style_range *style_ranges_get_range_at(struct style_ranges *, u_int,
 		     u_int);
+
+/* popup-attach.c */
+struct window_pane *popup_attach_resolve(struct window_pane *);
+int		 popup_attach_is_borrowed(struct window_pane *);
+int		 popup_attach_pane(struct window_pane *, struct window *,
+		     struct window_pane *, struct layout_geometry *, int,
+		     char **);
+void		 popup_attach_park(struct window_pane *);
+void		 popup_attach_close(struct window_pane *);
+void		 popup_attach_window_closed(struct window *);
+void		 popup_attach_pane_destroyed(struct window_pane *);
 
 /* spawn.c */
 struct winlink	*spawn_window(struct spawn_context *, char **);
