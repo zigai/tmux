@@ -1109,15 +1109,21 @@ window_zoomed_pane(struct window *w)
 }
 
 int
+window_pane_is_over_zoom(struct window_pane *wp)
+{
+	if (~wp->window->flags & WINDOW_ZOOMED)
+		return (0);
+	if (~wp->flags & PANE_FLOATOVERZOOM)
+		return (0);
+	return (window_pane_is_floating(wp));
+}
+
+int
 window_active_pane_is_over_zoom(struct window *w)
 {
-	if (~w->flags & WINDOW_ZOOMED)
-		return (0);
 	if (w->active == NULL)
 		return (0);
-	if (~w->active->flags & PANE_FLOATOVERZOOM)
-		return (0);
-	return (window_pane_is_floating(w->active));
+	return (window_pane_is_over_zoom(w->active));
 }
 
 int
