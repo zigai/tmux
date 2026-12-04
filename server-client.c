@@ -959,6 +959,18 @@ server_client_window_position(struct client *c, u_int x, u_int y, u_int *px,
 	return (0);
 }
 
+/* Check if a press inside wp should capture subsequent drag and release. */
+static int
+server_client_pane_captures_drag(struct window *w, struct window_pane *wp)
+{
+	if (wp == NULL || wp->window != w)
+		return (0);
+	if (wp == w->modal)
+		return (1);
+	return (TAILQ_EMPTY(&wp->modes) &&
+	    (wp->screen->mode & ALL_MOUSE_MODES) != 0);
+}
+
 /* Check for mouse keys. */
 static key_code
 server_client_check_mouse(struct client *c, struct key_event *event)
@@ -966,11 +978,11 @@ server_client_check_mouse(struct client *c, struct key_event *event)
 	struct mouse_event		*m = &event->m;
 	struct session			*s = c->session;
 	struct window			*w = s->curw->window;
-	struct window_pane		*wp = NULL, *lwp = NULL;
+	struct window_pane		*wp = NULL, *lwp = NULL, *cwp = NULL;
 	u_int				 x, y, sx, sy, px, py, n, sl_mpos = 0;
 	u_int				 b, bn;
 	int				 ignore = 0, outside;
-	int				 modal_drag = 0;
+	int				 captured_drag = 0;
 	key_code			 key;
 	struct timeval			 tv;
 	struct style_range		*sr;
@@ -1080,11 +1092,16 @@ have_event:
 	m->ignore = ignore;
 	m->captured = 0;
 
-	if (w->modal != NULL &&
-	    (type == KEYC_TYPE_MOUSEDRAG || type == KEYC_TYPE_MOUSEUP) &&
-	    c->tty.mouse_capture_pane == (int)w->modal->id) {
-		modal_drag = 1;
-		wp = w->modal;
+	cwp = window_pane_find_by_id(c->tty.mouse_capture_pane);
+	if ((type == KEYC_TYPE_MOUSEDRAG || type == KEYC_TYPE_MOUSEUP) &&
+	    cwp != NULL &&
+	    (w->modal == NULL || cwp == w->modal) &&
+	    server_client_pane_captures_drag(w, cwp) &&
+	    (cwp == w->modal ||
+	     (c->tty.mouse_drag_update == NULL &&
+	      c->tty.mouse_drag_release == NULL))) {
+		captured_drag = 1;
+		wp = cwp;
 		loc = KEYC_MOUSE_LOCATION_PANE;
 		m->wp = wp->id;
 		m->w = w->id;
@@ -1147,8 +1164,8 @@ have_event:
 		}
 		server_client_update_scrollbar_hover(c, type, px, py);
 
-		if (modal_drag) {
-			/* Keep the drag with the modal pane. */
+		if (captured_drag) {
+			/* Keep the drag with the capturing pane. */
 		} else if (type == KEYC_TYPE_MOUSEDRAG && lwp != NULL) {
 			/* Use pane from last mouse event. */
 			wp = lwp;
@@ -1161,7 +1178,7 @@ have_event:
 			m->w = w->id;
 			log_debug("mouse %u,%u on empty area", x, y);
 		} else {
-			if (!modal_drag) {
+			if (!captured_drag) {
 				loc = server_client_check_mouse_in_pane(wp, px,
 				    py, &sl_mpos);
 			}
@@ -1188,14 +1205,14 @@ have_event:
 		server_client_update_scrollbar_hover(c, type, -1, -1);
 
 	/*
-	 * A press inside a modal pane captures the pointer, so a drag or
-	 * release outside it still goes to that pane.
+	 * A press inside a modal pane or mouse-reporting pane captures the
+	 * pointer, so a drag or release outside it still goes to that pane.
 	 */
 	if (type == KEYC_TYPE_MOUSEDOWN ||
 	    type == KEYC_TYPE_SECONDCLICK ||
 	    type == KEYC_TYPE_TRIPLECLICK) {
-		if (loc == KEYC_MOUSE_LOCATION_PANE && wp != NULL &&
-		    wp == w->modal)
+		if (loc == KEYC_MOUSE_LOCATION_PANE &&
+		    server_client_pane_captures_drag(w, wp))
 			c->tty.mouse_capture_pane = wp->id;
 		else
 			c->tty.mouse_capture_pane = -1;
@@ -1296,7 +1313,7 @@ have_event:
 		c->tty.mouse_drag_flag = MOUSE_BUTTONS(b) + 1;
 
 		/* Change the pane if the drag did not start on status line. */
-		if (modal_drag)
+		if (captured_drag)
 			c->tty.mouse_last_pane = wp->id;
 		else if (!c->tty.mouse_drag_status && lwp == NULL) {
 			lwp = wp = window_get_active_at(w, px, py);

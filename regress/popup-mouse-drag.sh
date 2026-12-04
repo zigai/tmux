@@ -218,4 +218,26 @@ if [ "$CASE" = all ] || [ "$CASE" = modifiers ]; then
 	    fail "Normalizing phantom motion lost Shift/Meta/Ctrl packet modifiers"
 fi
 
+if [ "$CASE" = all ] || [ "$CASE" = pane-capture ]; then
+	cleanup
+	$TMUX new-session -d -s outer -x 100 -y 40 'sh -c '\''stty raw -echo; printf "\033[?1002h\033[?1006h"; exec stdbuf -i0 -o0 tr "\033" E'\''' || exit 1
+	$TMUX set -g mouse on || exit 1
+	$TMUX set -g status-position top || exit 1
+	$TMUX set -s escape-time 0 || exit 1
+	LEFT_PANE=$($TMUX display -pt outer '#{pane_id}')
+	$TMUX split-window -h -t outer 'sleep 100' || exit 1
+	$TMUX select-pane -t "$LEFT_PANE" || exit 1
+	$TMUX2 new-session -d -s runner -x 100 -y 41 "$TMUX attach -t outer" || exit 1
+	sleep 0.5
+	OUTER=$($TMUX2 display -p -t runner '#{pane_id}')
+	# Drag from left SGR pane across border into right pane and release there.
+	send_mouse '\033[<0;5;5M\033[<32;70;5M\033[<0;70;5m'
+	$TMUX capture-pane -pJt "$LEFT_PANE" | grep -F 'E[<0;50;4m' >/dev/null ||
+	    fail "Non-modal SGR pane drag release in adjacent pane was not captured"
+	# Drag from left SGR pane onto top status bar and release there.
+	send_mouse '\033[<0;5;5M\033[<32;5;1M\033[<0;5;1m'
+	$TMUX capture-pane -pJt "$LEFT_PANE" | grep -F 'E[<0;5;1m' >/dev/null ||
+	    fail "Non-modal SGR pane drag release on status bar was not captured"
+fi
+
 exit 0
