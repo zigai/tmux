@@ -217,6 +217,30 @@ server_lock_client(struct client *c)
 	proc_send(c->peer, MSG_LOCK, -1, cmd, strlen(cmd) + 1);
 }
 
+/*
+ * Remove a pane floating over a zoomed pane without unzooming, unless only one
+ * pane would be left. If the next active pane is hidden, the zoom moves to it
+ * as it would if the window was unzoomed and zoomed again.
+ */
+static int
+server_remove_over_zoom_pane(struct window_pane *wp)
+{
+	struct window	*w = wp->window;
+
+	if (!window_pane_is_over_zoom(wp) || window_count_panes(w, 1) <= 2)
+		return (0);
+
+	server_client_remove_pane(wp);
+	layout_close_pane(wp);
+	window_remove_pane(w, wp);
+	if (!window_pane_is_visible(w->active)) {
+		window_unzoom(w, 1);
+		window_zoom(w->active);
+	}
+	server_redraw_window(w);
+	return (1);
+}
+
 void
 server_kill_pane(struct window_pane *wp)
 {
@@ -225,7 +249,7 @@ server_kill_pane(struct window_pane *wp)
 	if (window_count_panes(w, 1) == 1) {
 		server_kill_window(w, 1);
 		recalculate_sizes();
-	} else {
+	} else if (!server_remove_over_zoom_pane(wp)) {
 		window_push_zoom(w, 0, wp->flags & PANE_FLOATOVERZOOM);
 		server_client_remove_pane(wp);
 		layout_close_pane(wp);
@@ -426,6 +450,8 @@ server_destroy_pane(struct window_pane *wp, int notify)
 	if (notify)
 		server_fire_pane_exit("pane-exited", wp);
 
+	if (server_remove_over_zoom_pane(wp))
+		return;
 	window_push_zoom(w, 0, wp->flags & PANE_FLOATOVERZOOM);
 	server_client_remove_pane(wp);
 	layout_close_pane(wp);

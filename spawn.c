@@ -439,9 +439,11 @@ spawn_pane(struct spawn_context *sc, char **cause)
 	} else {
 		if (sc->lc == NULL) {
 			new_wp = window_add_pane(w, NULL, hlimit, sc->flags);
+			new_wp->flags |= PANE_SPAWNING;
 			layout_init(w, new_wp);
 		} else {
 			new_wp = window_add_pane(w, sc->wp0, hlimit, sc->flags);
+			new_wp->flags |= PANE_SPAWNING;
 			if (sc->flags & SPAWN_ZOOM)
 				layout_assign_pane(sc->lc, new_wp, 1);
 			else
@@ -453,11 +455,11 @@ spawn_pane(struct spawn_context *sc, char **cause)
 			new_wp->flags |= PANE_FLOATOVERZOOM;
 
 		/*
-		 * If window currently zoomed, window_set_active_pane calls
-		 * window_unzoom which it copies back the saved_layout_cell.
+		 * Only panes floating over a zoomed pane are created without
+		 * unzooming, and these also need a cell in the saved layout.
 		 */
 		if (w->flags & WINDOW_ZOOMED)
-			new_wp->saved_layout_cell = new_wp->layout_cell;
+			layout_save_floating_pane(new_wp, sc->wp0);
 		if (pane_command_prefix(sc, new_wp, &prefix_argc, &prefix_argv,
 		    cause) != 0)
 			goto fail;
@@ -538,6 +540,12 @@ spawn_pane(struct spawn_context *sc, char **cause)
 	log_debug("%s: cwd=%s", __func__, new_wp->cwd);
 	cmd_log_argv(new_wp->argc, new_wp->argv, "%s", __func__);
 	environ_log(child, "%s: environment ", __func__);
+
+	/*
+	 * The new process is started at the current size, so any resizes
+	 * still queued for an earlier process are no longer needed.
+	 */
+	window_pane_clear_resizes(new_wp, NULL);
 
 	/* Initialize the window size. */
 	memset(&ws, 0, sizeof ws);
@@ -685,7 +693,7 @@ spawn_pane(struct spawn_context *sc, char **cause)
 
 complete:
 	cmd_free_argv(prefix_argc, prefix_argv);
-	new_wp->flags &= ~PANE_EXITED;
+	new_wp->flags &= ~(PANE_EXITED|PANE_SPAWNING);
 	window_pane_utmp_add(new_wp);
 
 	sigprocmask(SIG_SETMASK, &oldset, NULL);
@@ -859,10 +867,8 @@ spawn_editor(struct client *c, const char *buf, size_t len,
 	lg.sy = w->sy * 9 / 10;
 	lg.xoff = w->sx / 2 - lg.sx / 2;
 	lg.yoff = w->sy / 2 - lg.sy / 2;
-	window_push_zoom(w, 0, 1);
 	lc = layout_floating_pane(w, NULL, &lg);
 	if (lc == NULL) {
-		window_pop_zoom(w);
 		spawn_editor_free(es);
 		return (NULL);
 	}
@@ -886,11 +892,9 @@ spawn_editor(struct client *c, const char *buf, size_t len,
 	environ_free(env);
 	if (wp == NULL) {
 		free(cause);
-		window_pop_zoom(w);
 		spawn_editor_free(es);
 		return (NULL);
 	}
-	window_pop_zoom(w);
 	options_set_number(wp->options, "remain-on-exit", 0);
 	es->pid = wp->pid;
 	wp->editor = es;

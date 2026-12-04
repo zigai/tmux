@@ -336,8 +336,7 @@ fail:
 	 */
 	if (new_wp != NULL) {
 		server_client_remove_pane(new_wp);
-		if (!is_floating)
-			layout_close_pane(new_wp);
+		layout_close_pane(new_wp);
 		window_remove_pane(wp->window, new_wp);
 	}
 	window_pop_zoom(w);

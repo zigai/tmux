@@ -1109,15 +1109,21 @@ window_zoomed_pane(struct window *w)
 }
 
 int
+window_pane_is_over_zoom(struct window_pane *wp)
+{
+	if (~wp->window->flags & WINDOW_ZOOMED)
+		return (0);
+	if (~wp->flags & PANE_FLOATOVERZOOM)
+		return (0);
+	return (window_pane_is_floating(wp));
+}
+
+int
 window_active_pane_is_over_zoom(struct window *w)
 {
-	if (~w->flags & WINDOW_ZOOMED)
-		return (0);
 	if (w->active == NULL)
 		return (0);
-	if (~w->active->flags & PANE_FLOATOVERZOOM)
-		return (0);
-	return (window_pane_is_floating(w->active));
+	return (window_pane_is_over_zoom(w->active));
 }
 
 int
@@ -1817,18 +1823,12 @@ window_pane_resize(struct window_pane *wp, u_int sx, u_int sy)
 	struct window_pane_resize	*r;
 	struct event_payload		*ep;
 	struct cmd_find_state		 fs;
+	u_int				 osx = wp->sx, osy = wp->sy;
 
 	if (sx == wp->sx && sy == wp->sy)
 		return;
 
 	screen_write_stop_sync(wp);
-
-	r = xmalloc(sizeof *r);
-	r->sx = sx;
-	r->sy = sy;
-	r->osx = wp->sx;
-	r->osy = wp->sy;
-	TAILQ_INSERT_TAIL (&wp->resize_queue, r, entry);
 
 	wp->sx = sx;
 	wp->sy = sy;
@@ -1836,13 +1836,27 @@ window_pane_resize(struct window_pane *wp, u_int sx, u_int sy)
 	log_debug("%s: %%%u resize %ux%u", __func__, wp->id, sx, sy);
 	screen_resize(&wp->base, sx, sy, wp->base.saved_grid == NULL);
 #ifdef ENABLE_IMAGES
-	if (sx > r->osx)
+	if (sx > osx)
 		image_grid_resize_width(wp->base.grid, sx);
 #endif
 
 	wme = TAILQ_FIRST(&wp->modes);
 	if (wme != NULL && wme->mode->resize != NULL)
 		wme->mode->resize(wme, sx, sy);
+
+	/*
+	 * A pane being spawned is being given its first size and its process
+	 * will be started at that size, so there is nothing to tell anyone.
+	 */
+	if (wp->flags & PANE_SPAWNING)
+		return;
+
+	r = xmalloc(sizeof *r);
+	r->sx = sx;
+	r->sy = sy;
+	r->osx = osx;
+	r->osy = osy;
+	TAILQ_INSERT_TAIL(&wp->resize_queue, r, entry);
 
 	ep = event_payload_create();
 	cmd_find_from_pane(&fs, wp, 0);
@@ -1851,8 +1865,8 @@ window_pane_resize(struct window_pane *wp, u_int sx, u_int sy)
 	event_payload_set_window(ep, "window", wp->window);
 	event_payload_set_uint(ep, "width", sx);
 	event_payload_set_uint(ep, "height", sy);
-	event_payload_set_uint(ep, "old_width", r->osx);
-	event_payload_set_uint(ep, "old_height", r->osy);
+	event_payload_set_uint(ep, "old_width", osx);
+	event_payload_set_uint(ep, "old_height", osy);
 	events_fire("pane-resized", ep);
 }
 
