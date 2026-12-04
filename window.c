@@ -1695,16 +1695,57 @@ window_pane_free(struct window_pane *wp)
 	free(wp);
 }
 
+/* Most to read from a pane each time round the event loop. */
+#define WINDOW_PANE_READ_MAX 65536
+
+/*
+ * libevent reads at most 4096 bytes at a time, so read more here to let a
+ * large burst of output be parsed and drawn together rather than a piece
+ * each time round the event loop. Errors and end of file are left for
+ * libevent to report on its next read. libevent 2 keeps the end of the
+ * input buffer frozen except while it is reading itself.
+ */
+static void
+window_pane_read_more(struct window_pane *wp)
+{
+	struct evbuffer	*evb = wp->event->input;
+	size_t		 total = 0;
+	int		 n;
+
+#ifdef HAVE_EVENT2_EVENT_H
+	evbuffer_unfreeze(evb, 0);
+#endif
+	while (total < WINDOW_PANE_READ_MAX) {
+		n = evbuffer_read(evb, wp->fd, WINDOW_PANE_READ_MAX - total);
+		if (n <= 0)
+			break;
+		total += n;
+	}
+#ifdef HAVE_EVENT2_EVENT_H
+	evbuffer_freeze(evb, 0);
+#endif
+}
+
 static void
 window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
 {
 	struct window_pane		*wp = data;
 	struct evbuffer			*evb = wp->event->input;
 	struct window_pane_offset	*wpo = &wp->pipe_offset;
-	size_t				 size = EVBUFFER_LENGTH(evb);
+	size_t				 size;
 	char				*new_data;
 	size_t				 new_size;
 	struct client			*c;
+	int				 control = 0;
+
+	/* Control clients pace output, so leave reading to libevent. */
+	TAILQ_FOREACH(c, &clients, entry) {
+		if (c->session != NULL && (c->flags & CLIENT_CONTROL))
+			control = 1;
+	}
+	if (!control)
+		window_pane_read_more(wp);
+	size = EVBUFFER_LENGTH(evb);
 
 	if (wp->pipe_fd != -1) {
 		new_data = window_pane_get_new_data(wp, wpo, &new_size);
