@@ -19,6 +19,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 
+#include <ctype.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -69,6 +70,85 @@ spawn_log(const char *from, struct spawn_context *sc)
 	else
 		xsnprintf(tmp, sizeof tmp, "wl=none wp0=none");
 	log_debug("%s: s=$%u %s idx=%d", from, s->id, tmp, sc->idx);
+}
+
+/*
+ * Shell builtins and reserved words which may also exist as programs but
+ * which a shell would not run from PATH or would run differently.
+ */
+static const char *spawn_shell_words[] = {
+	".", "alias", "bg", "builtin", "case", "cd", "command", "declare",
+	"do", "done", "echo", "elif", "else", "esac", "eval", "exec", "exit",
+	"export", "false", "fc", "fg", "fi", "for", "function", "getopts",
+	"hash", "if", "in", "jobs", "kill", "let", "local", "nocorrect",
+	"noglob", "printf", "pwd", "read", "readonly", "return", "select",
+	"set", "shift", "source", "test", "then", "time", "times", "trap",
+	"true", "type", "typeset", "ulimit", "umask", "unalias", "unset",
+	"until", "wait", "while"
+};
+
+/*
+ * Split a command into words if every shell would read it as the same list
+ * of literal words: unquoted words may only contain characters with no
+ * special meaning and quoted text must be in single quotes without
+ * backslashes. Returns NULL if the command needs a shell.
+ */
+static char **
+spawn_simple_argv(const char *cmd)
+{
+	const char	 *cp = cmd;
+	char		**argv = NULL, *word;
+	int		  argc = 0;
+	size_t		  len;
+	u_int		  i;
+
+	word = xmalloc(strlen(cmd) + 1);
+	for (;;) {
+		while (*cp == ' ' || *cp == '\t')
+			cp++;
+		if (*cp == '\0')
+			break;
+		len = 0;
+		while (*cp != '\0' && *cp != ' ' && *cp != '\t') {
+			if (*cp != '\'') {
+				if ((u_char)*cp >= 0x80)
+					goto fail;
+				if (!isalnum((u_char)*cp) &&
+				    strchr("+,-./:@_", *cp) == NULL)
+					goto fail;
+				word[len++] = *cp++;
+				continue;
+			}
+			/* Reject '' which some shells treat as a quote. */
+			if (cp != cmd && cp[-1] == '\'')
+				goto fail;
+			for (cp++; *cp != '\''; cp++) {
+				if (*cp == '\0' || *cp == '\\')
+					goto fail;
+				word[len++] = *cp;
+			}
+			cp++;
+		}
+		word[len] = '\0';
+		argv = xreallocarray(argv, argc + 2, sizeof *argv);
+		argv[argc++] = xstrdup(word);
+		argv[argc] = NULL;
+	}
+	if (argc == 0)
+		goto fail;
+	if (strchr(argv[0], '/') == NULL) {
+		for (i = 0; i < nitems(spawn_shell_words); i++) {
+			if (strcmp(argv[0], spawn_shell_words[i]) == 0)
+				goto fail;
+		}
+	}
+	free(word);
+	return (argv);
+
+fail:
+	free(word);
+	cmd_free_argv(argc, argv);
+	return (NULL);
 }
 
 static void
@@ -561,6 +641,18 @@ spawn_pane(struct spawn_context *sc, char **cause)
 		argvp = cmd_copy_argv(new_wp->argc, new_wp->argv);
 		execvp(argvp[0], argvp);
 		_exit(1);
+	}
+
+	/*
+	 * If one argument in a modal pane and it is a simple command, run it
+	 * directly to avoid starting the shell. If that fails (it may be a
+	 * shell function or not in PATH until the shell starts), fall back to
+	 * the shell.
+	 */
+	if (new_wp->argc == 1 && (sc->flags & SPAWN_MODAL)) {
+		argvp = spawn_simple_argv(new_wp->argv[0]);
+		if (argvp != NULL)
+			execvp(argvp[0], argvp);
 	}
 
 	/*
