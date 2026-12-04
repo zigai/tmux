@@ -2930,6 +2930,7 @@ struct spawn_context {
 #define SPAWN_SPLIT 0x400
 #define SPAWN_MODAL 0x800
 #define SPAWN_FLOATOVERZOOM 0x1000
+#define SPAWN_DEFERDRAW 0x2000
 };
 
 /* Paste buffer. */

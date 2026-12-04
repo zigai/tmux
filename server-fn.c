@@ -228,7 +228,7 @@ server_remove_pane(struct window_pane *wp)
 {
 	struct window	*w = wp->window;
 	int		 unzoomed = 0, floating, active = (wp == w->active);
-	int		 over_zoom;
+	int		 over_zoom, deferred = (wp->flags & PANE_DEFERDRAW);
 
 	over_zoom = window_pane_is_over_zoom(wp) &&
 	    window_count_panes(w, 1) > 2;
@@ -237,7 +237,7 @@ server_remove_pane(struct window_pane *wp)
 		    wp->flags & PANE_FLOATOVERZOOM);
 	}
 	floating = window_pane_is_floating(wp);
-	if (!unzoomed && floating)
+	if (!unzoomed && floating && !deferred)
 		window_redraw_removed_floating_pane(wp);
 	server_client_remove_pane(wp);
 	layout_close_pane(wp);
@@ -255,7 +255,7 @@ server_remove_pane(struct window_pane *wp)
 		window_pop_zoom(w);
 	if (unzoomed || !floating)
 		server_redraw_window(w);
-	else if (active && w->active != NULL)
+	else if (active && w->active != NULL && !deferred)
 		window_redraw_active_style(w->active);
 	return (0);
 }

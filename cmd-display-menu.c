@@ -634,7 +634,8 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 	sc.lc = lc;
 	sc.idx = -1;
 	sc.cwd = args_get(args, 'd');
-	sc.flags = (SPAWN_FLOATING|SPAWN_MODAL|SPAWN_FLOATOVERZOOM);
+	sc.flags = (SPAWN_FLOATING|SPAWN_MODAL|SPAWN_FLOATOVERZOOM|
+	    SPAWN_DEFERDRAW);
 
 	if (count != 1 || *args_string(args, 0) != '\0')
 		args_to_vector(args, &sc.argc, &sc.argv);
@@ -678,8 +679,9 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 		}
 		options_set_string(new_wp->options, "window-active-style", 0,
 		    "%s", style);
-		new_wp->flags |= (PANE_REDRAW|PANE_STYLECHANGED|
-		    PANE_THEMECHANGED);
+		new_wp->flags |= (PANE_STYLECHANGED|PANE_THEMECHANGED);
+		if (~new_wp->flags & PANE_DEFERDRAW)
+			new_wp->flags |= PANE_REDRAW;
 	}
 	if (border_style != NULL) {
 		if (options_set_string(new_wp->options, "pane-border-style", 0,
@@ -712,7 +714,6 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 	}
 
 	new_wp->wait_item = item;
-	window_pane_defer_draw(new_wp);
 	window_redraw_new_floating_pane(new_wp);
 	if (sc.argv != NULL)
 		cmd_free_argv(sc.argc, sc.argv);

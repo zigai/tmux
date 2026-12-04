@@ -794,7 +794,7 @@ window_set_active_pane(struct window *w, struct window_pane *wp, int notify)
 	 */
 	if (unzoomed)
 		server_redraw_window(w);
-	else {
+	else if (~wp->flags & PANE_DEFERDRAW) {
 		server_redraw_window_borders(w);
 		server_status_window(w);
 	}
@@ -849,6 +849,14 @@ window_redraw_active_switch(struct window *w, struct window_pane *wp)
 		return;
 	if (wp == w->active)
 		return;
+	if (wp->flags & PANE_DEFERDRAW) {
+		if (window_pane_is_floating(wp)) {
+			TAILQ_REMOVE(&w->z_index, wp, zentry);
+			TAILQ_INSERT_HEAD(&w->z_index, wp, zentry);
+			redraw_invalidate_scene(w);
+		}
+		return;
+	}
 
 	for (;;) {
 		window_redraw_active_style(wp);
@@ -3169,12 +3177,11 @@ window_redraw_new_floating_pane(struct window_pane *wp)
 	struct window		*w = wp->window;
 	struct window_pane	*lastwp = TAILQ_FIRST(&w->last_panes);
 
+	if (wp->flags & PANE_DEFERDRAW)
+		return;
 	if (wp == w->active && lastwp != NULL)
 		window_redraw_active_style(lastwp);
-	if (~wp->flags & PANE_DEFERDRAW) {
-		window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx,
-		    wp->sy);
-	}
+	window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx, wp->sy);
 	server_redraw_window_borders(w);
 	server_status_window(w);
 }
@@ -3232,11 +3239,8 @@ window_pane_end_defer_draw(struct window_pane *wp)
 		evtimer_del(&wp->defer_timer);
 
 	redraw_invalidate_scene(w);
-	if (window_pane_is_floating(wp)) {
-		window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx,
-		    wp->sy);
-		server_redraw_window_borders(w);
-		server_status_window(w);
-	} else
+	if (window_pane_is_floating(wp))
+		window_redraw_new_floating_pane(wp);
+	else
 		server_redraw_window(w);
 }

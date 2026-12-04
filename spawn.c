@@ -703,6 +703,8 @@ complete:
 
 	if (sc->flags & SPAWN_RESPAWN)
 		return (new_wp);
+	if ((sc->flags & SPAWN_DEFERDRAW) && (~sc->flags & SPAWN_EMPTY))
+		window_pane_defer_draw(new_wp);
 	if (sc->flags & SPAWN_MODAL) {
 		w->modal_last = w->active;
 		w->modal = new_wp;
