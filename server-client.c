@@ -1142,7 +1142,7 @@ have_event:
 			    (type == KEYC_TYPE_MOUSEDOWN ||
 			     type == KEYC_TYPE_SECONDCLICK ||
 			     type == KEYC_TYPE_TRIPLECLICK))
-				server_kill_pane(w->modal);
+				popup_attach_close(w->modal);
 			return (KEYC_UNKNOWN);
 		}
 		server_client_update_scrollbar_hover(c, type, px, py);
@@ -2057,7 +2057,7 @@ server_client_handle_key0(struct client *c, struct key_event *event,
 		    wp == wp->window->modal &&
 		    (wp->flags & PANE_CLOSEONCANCEL) &&
 		    (event->key == '\033' || event->key == ('c'|KEYC_CTRL))) {
-			server_kill_pane(wp);
+			popup_attach_close(wp);
 			return (0);
 		}
 		if (wp != NULL &&

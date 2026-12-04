@@ -528,8 +528,10 @@ window_add_ref(struct window *w, const char *from)
 void
 window_remove_ref(struct window *w, const char *from)
 {
-	if (w->references == 1)
+	if (w->references == 1) {
+		popup_attach_window_closed(w);
 		events_fire_window("window-closed", w);
+	}
 
 	w->references--;
 	log_debug("%s: @%u %s, now %d", __func__, w->id, from, w->references);
@@ -1645,6 +1647,7 @@ window_pane_utmp_remove(__unused struct window_pane *wp)
 static void
 window_pane_destroy(struct window_pane *wp)
 {
+	popup_attach_pane_destroyed(wp);
 	window_pane_wait_finish(wp);
 	spawn_editor_finish(wp);
 
