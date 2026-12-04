@@ -352,9 +352,11 @@ spawn_pane(struct spawn_context *sc, char **cause)
 	} else {
 		if (sc->lc == NULL) {
 			new_wp = window_add_pane(w, NULL, hlimit, sc->flags);
+			new_wp->flags |= PANE_SPAWNING;
 			layout_init(w, new_wp);
 		} else {
 			new_wp = window_add_pane(w, sc->wp0, hlimit, sc->flags);
+			new_wp->flags |= PANE_SPAWNING;
 			if (sc->flags & SPAWN_ZOOM)
 				layout_assign_pane(sc->lc, new_wp, 1);
 			else
@@ -447,6 +449,12 @@ spawn_pane(struct spawn_context *sc, char **cause)
 	log_debug("%s: cwd=%s", __func__, new_wp->cwd);
 	cmd_log_argv(new_wp->argc, new_wp->argv, "%s", __func__);
 	environ_log(child, "%s: environment ", __func__);
+
+	/*
+	 * The new process is started at the current size, so any resizes
+	 * still queued for an earlier process are no longer needed.
+	 */
+	window_pane_clear_resizes(new_wp, NULL);
 
 	/* Initialize the window size. */
 	memset(&ws, 0, sizeof ws);
@@ -585,7 +593,7 @@ spawn_pane(struct spawn_context *sc, char **cause)
 	_exit(1);
 
 complete:
-	new_wp->flags &= ~PANE_EXITED;
+	new_wp->flags &= ~(PANE_EXITED|PANE_SPAWNING);
 	window_pane_utmp_add(new_wp);
 
 	sigprocmask(SIG_SETMASK, &oldset, NULL);

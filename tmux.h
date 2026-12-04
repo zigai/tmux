@@ -1386,6 +1386,7 @@ struct window_pane {
 #define PANE_FLOATOVERZOOM 0x200000
 #define PANE_CLOSEONCANCEL 0x400000
 #define PANE_UTMP 0x800000
+#define PANE_SPAWNING 0x1000000
 
 	bitstr_t	*sync_dirty;
 	u_int		 sync_dirty_size;
