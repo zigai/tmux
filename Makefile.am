@@ -202,6 +202,7 @@ dist_tmux_SOURCES = \
 	pane-ranges-find.c \
 	paste.c \
 	pointer-shapes.c \
+	popup-attach.c \
 	proc.c \
 	program-status.c \
 	prompt-history.c \

@@ -528,8 +528,10 @@ window_add_ref(struct window *w, const char *from)
 void
 window_remove_ref(struct window *w, const char *from)
 {
-	if (w->references == 1)
+	if (w->references == 1) {
+		popup_attach_window_closed(w);
 		events_fire_window("window-closed", w);
+	}
 
 	w->references--;
 	log_debug("%s: @%u %s, now %d", __func__, w->id, from, w->references);
@@ -792,7 +794,7 @@ window_set_active_pane(struct window *w, struct window_pane *wp, int notify)
 	 */
 	if (unzoomed)
 		server_redraw_window(w);
-	else {
+	else if (~wp->flags & PANE_DEFERDRAW) {
 		server_redraw_window_borders(w);
 		server_status_window(w);
 	}
@@ -810,40 +812,54 @@ window_pane_get_palette(struct window_pane *wp, int c)
 	return (colour_palette_get(&wp->palette, c));
 }
 
+/*
+ * Redraw a pane if its active and inactive styles or palettes are different,
+ * because it is becoming active or inactive.
+ */
 void
-window_redraw_active_switch(struct window *w, struct window_pane *wp)
+window_redraw_active_style(struct window_pane *wp)
 {
 	struct grid_cell	*gc1, *gc2;
 	int			 c1, c2;
 
+	gc1 = &wp->cached_gc;
+	gc2 = &wp->cached_active_gc;
+	if (!grid_cells_look_equal(gc1, gc2))
+		wp->flags |= PANE_REDRAW;
+	else if (wp->cached_dim != wp->cached_active_dim)
+		wp->flags |= PANE_REDRAW;
+	else {
+		c1 = window_pane_get_palette(wp, gc1->fg);
+		c2 = window_pane_get_palette(wp, gc2->fg);
+		if (c1 != c2)
+			wp->flags |= PANE_REDRAW;
+		else {
+			c1 = window_pane_get_palette(wp, gc1->bg);
+			c2 = window_pane_get_palette(wp, gc2->bg);
+			if (c1 != c2)
+				wp->flags |= PANE_REDRAW;
+		}
+	}
+}
+
+void
+window_redraw_active_switch(struct window *w, struct window_pane *wp)
+{
 	if (w->modal != NULL && wp != w->modal)
 		return;
 	if (wp == w->active)
 		return;
+	if (wp->flags & PANE_DEFERDRAW) {
+		if (window_pane_is_floating(wp)) {
+			TAILQ_REMOVE(&w->z_index, wp, zentry);
+			TAILQ_INSERT_HEAD(&w->z_index, wp, zentry);
+			redraw_invalidate_scene(w);
+		}
+		return;
+	}
 
 	for (;;) {
-		/*
-		 * If the active and inactive styles or palettes are different,
-		 * need to redraw the panes.
-		 */
-		gc1 = &wp->cached_gc;
-		gc2 = &wp->cached_active_gc;
-		if (!grid_cells_look_equal(gc1, gc2))
-			wp->flags |= PANE_REDRAW;
-		else if (wp->cached_dim != wp->cached_active_dim)
-			wp->flags |= PANE_REDRAW;
-		else {
-			c1 = window_pane_get_palette(wp, gc1->fg);
-			c2 = window_pane_get_palette(wp, gc2->fg);
-			if (c1 != c2)
-				wp->flags |= PANE_REDRAW;
-			else {
-				c1 = window_pane_get_palette(wp, gc1->bg);
-				c2 = window_pane_get_palette(wp, gc2->bg);
-				if (c1 != c2)
-					wp->flags |= PANE_REDRAW;
-			}
-		}
+		window_redraw_active_style(wp);
 		if (wp == w->active)
 			break;
 
@@ -1109,15 +1125,21 @@ window_zoomed_pane(struct window *w)
 }
 
 int
+window_pane_is_over_zoom(struct window_pane *wp)
+{
+	if (~wp->window->flags & WINDOW_ZOOMED)
+		return (0);
+	if (~wp->flags & PANE_FLOATOVERZOOM)
+		return (0);
+	return (window_pane_is_floating(wp));
+}
+
+int
 window_active_pane_is_over_zoom(struct window *w)
 {
-	if (~w->flags & WINDOW_ZOOMED)
-		return (0);
 	if (w->active == NULL)
 		return (0);
-	if (~w->active->flags & PANE_FLOATOVERZOOM)
-		return (0);
-	return (window_pane_is_floating(w->active));
+	return (window_pane_is_over_zoom(w->active));
 }
 
 int
@@ -1633,6 +1655,7 @@ window_pane_utmp_remove(__unused struct window_pane *wp)
 static void
 window_pane_destroy(struct window_pane *wp)
 {
+	popup_attach_pane_destroyed(wp);
 	window_pane_wait_finish(wp);
 	spawn_editor_finish(wp);
 
@@ -1672,6 +1695,8 @@ window_pane_destroy(struct window_pane *wp)
 		event_del(&wp->resize_timer);
 	if (event_initialized(&wp->sync_timer))
 		event_del(&wp->sync_timer);
+	if (event_initialized(&wp->defer_timer))
+		event_del(&wp->defer_timer);
 	if (event_initialized(&wp->sb_auto_timer))
 		event_del(&wp->sb_auto_timer);
 	window_pane_clear_resizes(wp, NULL);
@@ -1699,16 +1724,57 @@ window_pane_free(struct window_pane *wp)
 	free(wp);
 }
 
+/* Most to read from a pane each time round the event loop. */
+#define WINDOW_PANE_READ_MAX 65536
+
+/*
+ * libevent reads at most 4096 bytes at a time, so read more here to let a
+ * large burst of output be parsed and drawn together rather than a piece
+ * each time round the event loop. Errors and end of file are left for
+ * libevent to report on its next read. libevent 2 keeps the end of the
+ * input buffer frozen except while it is reading itself.
+ */
+static void
+window_pane_read_more(struct window_pane *wp)
+{
+	struct evbuffer	*evb = wp->event->input;
+	size_t		 total = 0;
+	int		 n;
+
+#ifdef HAVE_EVENT2_EVENT_H
+	evbuffer_unfreeze(evb, 0);
+#endif
+	while (total < WINDOW_PANE_READ_MAX) {
+		n = evbuffer_read(evb, wp->fd, WINDOW_PANE_READ_MAX - total);
+		if (n <= 0)
+			break;
+		total += n;
+	}
+#ifdef HAVE_EVENT2_EVENT_H
+	evbuffer_freeze(evb, 0);
+#endif
+}
+
 static void
 window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
 {
 	struct window_pane		*wp = data;
 	struct evbuffer			*evb = wp->event->input;
 	struct window_pane_offset	*wpo = &wp->pipe_offset;
-	size_t				 size = EVBUFFER_LENGTH(evb);
+	size_t				 size;
 	char				*new_data;
 	size_t				 new_size;
 	struct client			*c;
+	int				 control = 0;
+
+	/* Control clients pace output, so leave reading to libevent. */
+	TAILQ_FOREACH(c, &clients, entry) {
+		if (c->session != NULL && (c->flags & CLIENT_CONTROL))
+			control = 1;
+	}
+	if (!control)
+		window_pane_read_more(wp);
+	size = EVBUFFER_LENGTH(evb);
 
 	if (wp->pipe_fd != -1) {
 		new_data = window_pane_get_new_data(wp, wpo, &new_size);
@@ -1724,6 +1790,8 @@ window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
 			control_write_output(c, wp);
 	}
 	input_parse_pane(wp);
+	if ((wp->flags & PANE_DEFERDRAW) && (~wp->base.mode & MODE_SYNC))
+		window_pane_end_defer_draw(wp);
 	bufferevent_disable(wp->event, EV_READ);
 }
 
@@ -1776,18 +1844,12 @@ window_pane_resize(struct window_pane *wp, u_int sx, u_int sy)
 	struct window_pane_resize	*r;
 	struct event_payload		*ep;
 	struct cmd_find_state		 fs;
+	u_int				 osx = wp->sx, osy = wp->sy;
 
 	if (sx == wp->sx && sy == wp->sy)
 		return;
 
 	screen_write_stop_sync(wp);
-
-	r = xmalloc(sizeof *r);
-	r->sx = sx;
-	r->sy = sy;
-	r->osx = wp->sx;
-	r->osy = wp->sy;
-	TAILQ_INSERT_TAIL (&wp->resize_queue, r, entry);
 
 	wp->sx = sx;
 	wp->sy = sy;
@@ -1795,13 +1857,27 @@ window_pane_resize(struct window_pane *wp, u_int sx, u_int sy)
 	log_debug("%s: %%%u resize %ux%u", __func__, wp->id, sx, sy);
 	screen_resize(&wp->base, sx, sy, wp->base.saved_grid == NULL);
 #ifdef ENABLE_IMAGES
-	if (sx > r->osx)
+	if (sx > osx)
 		image_grid_resize_width(wp->base.grid, sx);
 #endif
 
 	wme = TAILQ_FIRST(&wp->modes);
 	if (wme != NULL && wme->mode->resize != NULL)
 		wme->mode->resize(wme, sx, sy);
+
+	/*
+	 * A pane being spawned is being given its first size and its process
+	 * will be started at that size, so there is nothing to tell anyone.
+	 */
+	if (wp->flags & PANE_SPAWNING)
+		return;
+
+	r = xmalloc(sizeof *r);
+	r->sx = sx;
+	r->sy = sy;
+	r->osx = osx;
+	r->osy = osy;
+	TAILQ_INSERT_TAIL(&wp->resize_queue, r, entry);
 
 	ep = event_payload_create();
 	cmd_find_from_pane(&fs, wp, 0);
@@ -1810,8 +1886,8 @@ window_pane_resize(struct window_pane *wp, u_int sx, u_int sy)
 	event_payload_set_window(ep, "window", wp->window);
 	event_payload_set_uint(ep, "width", sx);
 	event_payload_set_uint(ep, "height", sy);
-	event_payload_set_uint(ep, "old_width", r->osx);
-	event_payload_set_uint(ep, "old_height", r->osy);
+	event_payload_set_uint(ep, "old_width", osx);
+	event_payload_set_uint(ep, "old_height", osy);
 	events_fire("pane-resized", ep);
 }
 
@@ -1856,6 +1932,7 @@ window_pane_set_mode(struct window_pane *wp, struct window_pane *swp,
 	}
 	wme->kill = args != NULL ? args_has(args, 'k') : 0;
 	wp->screen = wme->screen;
+	window_pane_end_defer_draw(wp);
 
 	wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR|PANE_CHANGED);
 	layout_fix_panes(w, NULL);
@@ -3083,7 +3160,87 @@ void
 window_redraw_floating_pane(struct window_pane *wp, int oxoff, int oyoff,
     int osx, int osy)
 {
+	window_pane_end_defer_draw(wp);
 	window_damage_floating_pane(wp, oxoff, oyoff, osx, osy);
 	window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx, wp->sy);
 	server_status_window(wp->window);
+}
+
+/*
+ * Redraw a floating pane added to a window without changing the rest of the
+ * layout. Only its own area, the borders and the style of the last active pane
+ * need to be redrawn.
+ */
+void
+window_redraw_new_floating_pane(struct window_pane *wp)
+{
+	struct window		*w = wp->window;
+	struct window_pane	*lastwp = TAILQ_FIRST(&w->last_panes);
+
+	if (wp->flags & PANE_DEFERDRAW)
+		return;
+	if (wp == w->active && lastwp != NULL)
+		window_redraw_active_style(lastwp);
+	window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx, wp->sy);
+	server_redraw_window_borders(w);
+	server_status_window(w);
+}
+
+/*
+ * Report damage for a floating pane's area before it is removed, so whatever
+ * it covered is redrawn.
+ */
+void
+window_redraw_removed_floating_pane(struct window_pane *wp)
+{
+	window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx, wp->sy);
+	server_redraw_window_borders(wp->window);
+	server_status_window(wp->window);
+}
+
+static void
+window_pane_defer_callback(__unused int fd, __unused short events, void *arg)
+{
+	struct window_pane	*wp = arg;
+
+	log_debug("%%%u defer timer expired", wp->id);
+	window_pane_end_defer_draw(wp);
+}
+
+/*
+ * Do not draw a new pane until its command writes something, it exits or a
+ * short time passes, so it is not first shown empty and then drawn again.
+ */
+void
+window_pane_defer_draw(struct window_pane *wp)
+{
+	struct timeval	tv = { .tv_usec = 30000 };
+
+	if (wp->fd == -1)
+		return;
+	wp->flags |= PANE_DEFERDRAW;
+	if (!event_initialized(&wp->defer_timer))
+		evtimer_set(&wp->defer_timer, window_pane_defer_callback, wp);
+	evtimer_add(&wp->defer_timer, &tv);
+	redraw_invalidate_scene(wp->window);
+}
+
+/* Start drawing a pane whose drawing was deferred. */
+void
+window_pane_end_defer_draw(struct window_pane *wp)
+{
+	struct window	*w = wp->window;
+
+	if (~wp->flags & PANE_DEFERDRAW)
+		return;
+	log_debug("%%%u ending deferred draw", wp->id);
+	wp->flags &= ~PANE_DEFERDRAW;
+	if (event_initialized(&wp->defer_timer))
+		evtimer_del(&wp->defer_timer);
+
+	redraw_invalidate_scene(w);
+	if (window_pane_is_floating(wp))
+		window_redraw_new_floating_pane(wp);
+	else
+		server_redraw_window(w);
 }

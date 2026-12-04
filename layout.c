@@ -1508,6 +1508,11 @@ layout_floating_pane(struct window *w, struct window_pane *wp,
 {
 	struct layout_cell	*lc, *lcnew, *lcparent;
 
+	/* Panes hidden by zoom have no cell, so use the zoomed pane. */
+	if ((w->flags & WINDOW_ZOOMED) &&
+	    (wp == NULL || wp->layout_cell == NULL))
+		wp = window_zoomed_pane(w);
+
 	if (wp == NULL)
 		lc = w->layout_root;
 	else
@@ -1530,6 +1535,24 @@ layout_floating_pane(struct window *w, struct window_pane *wp,
 	return (lcnew);
 }
 
+/*
+ * Add a floating pane created while the window is zoomed to the saved layout
+ * after another pane, so it is kept when the window is unzoomed.
+ */
+void
+layout_save_floating_pane(struct window_pane *wp, struct window_pane *other)
+{
+	struct layout_cell	*lc = other->saved_layout_cell, *lcnew;
+
+	lcnew = layout_create_cell(lc->parent);
+	TAILQ_INSERT_AFTER(&lc->parent->cells, lc, lcnew, entry);
+	lcnew->flags |= LAYOUT_CELL_FLOATING;
+	memcpy(&lcnew->g, &wp->layout_cell->g, sizeof lcnew->g);
+
+	lcnew->wp = wp;
+	wp->saved_layout_cell = lcnew;
+}
+
 /* Destroy the cell associated with a pane. */
 void
 layout_close_pane(struct window_pane *wp)
@@ -1542,6 +1565,13 @@ layout_close_pane(struct window_pane *wp)
 	/* Remove the cell. */
 	layout_destroy_cell(w, wp->layout_cell, &w->layout_root);
 	wp->layout_cell = NULL;
+
+	/* And the saved cell of a pane floating over a zoomed pane. */
+	if (wp->saved_layout_cell != NULL) {
+		layout_destroy_cell(w, wp->saved_layout_cell,
+		    &w->saved_layout_root);
+		wp->saved_layout_cell = NULL;
+	}
 
 	/* Fix pane offsets and sizes. */
 	if (w->layout_root != NULL) {
@@ -1716,12 +1746,17 @@ layout_get_floating_cell(struct cmdq_item *item, struct args *args,
 			return (NULL);
 	}
 
-	if (flags & SPAWN_FLOATOVERZOOM)
-		window_push_zoom(wp->window, 0, 1);
-	else if (window_active_pane_is_over_zoom(w))
-		window_push_zoom(wp->window, 0, 1);
-	else
-		window_push_zoom(wp->window, 1, (flags & SPAWN_ZOOM));
+	/*
+	 * A pane floating over a zoomed pane is added without unzooming,
+	 * unless it is to be zoomed itself.
+	 */
+	if ((~flags & SPAWN_FLOATOVERZOOM) || (flags & SPAWN_ZOOM)) {
+		if ((flags & SPAWN_FLOATOVERZOOM) ||
+		    window_active_pane_is_over_zoom(w))
+			window_push_zoom(wp->window, 0, 1);
+		else
+			window_push_zoom(wp->window, 1, (flags & SPAWN_ZOOM));
+	}
 	lcnew = layout_floating_pane(w, wp, &fg);
 	return (lcnew);
 }

@@ -56,12 +56,12 @@ const struct cmd_entry cmd_display_popup_entry = {
 	.description = "Create a floating pane (compatibility command).",
 	.alias = "popup",
 
-	.args = { "Bb:Cc:d:e:Eh:ks:S:t:T:w:x:y:", 0, -1, NULL },
+	.args = { "Bb:Cc:d:e:Eh:kp:s:S:t:T:w:x:y:", 0, -1, NULL },
 	.usage = "[-BCEk] [-b border-lines] [-c target-client] "
-		 "[-d start-directory] [-e environment] [-h height] "
-		 "[-s style] [-S border-style] " CMD_TARGET_PANE_USAGE
-		 " [-T title] [-w width] [-x position] [-y position] "
-		 "[shell-command [argument ...]]",
+		"[-d start-directory] [-e environment] [-h height] "
+		"[-p src-pane] [-s style] [-S border-style] "
+		CMD_TARGET_PANE_USAGE " [-T title] [-w width] [-x position] "
+		"[-y position] [shell-command [argument ...]]",
 
 	.target = { 't', CMD_FIND_PANE, 0 },
 
@@ -447,6 +447,64 @@ cmd_display_popup_get_lines(const char *value, char **cause)
 	return (options_find_choice(oe, value, cause));
 }
 
+/*
+ * Show an existing pane as the popup. This does not wait for the pane to exit
+ * and keys still go through the key tables, so a key binding can run it again
+ * to put the pane back.
+ */
+static enum cmd_retval
+cmd_display_popup_attach(struct cmdq_item *item, struct args *args,
+    struct window *w, struct window_pane *wp, struct window_pane *src_wp,
+    struct layout_geometry *lg, enum pane_lines lines)
+{
+	const char	*style = args_get(args, 's');
+	const char	*border_style = args_get(args, 'S');
+	char		*cause = NULL, *title, *format;
+	int		 flags = 0;
+
+	if (!args_has(args, 'E'))
+		flags |= PANE_CLOSEONCANCEL;
+	if (popup_attach_pane(src_wp, w, wp, lg, flags, &cause) != 0) {
+		cmdq_error(item, "%s", cause);
+		free(cause);
+		return (CMD_RETURN_ERROR);
+	}
+
+	options_set_number(src_wp->options, "pane-border-lines", lines);
+	if (style != NULL) {
+		if (options_set_string(src_wp->options, "window-style", 0,
+		    "%s", style) == NULL) {
+			cmdq_error(item, "bad style: %s", style);
+			popup_attach_park(src_wp);
+			return (CMD_RETURN_ERROR);
+		}
+		options_set_string(src_wp->options, "window-active-style", 0,
+		    "%s", style);
+	}
+	if (border_style != NULL) {
+		if (options_set_string(src_wp->options, "pane-border-style", 0,
+		    "%s", border_style) == NULL) {
+			cmdq_error(item, "bad border style: %s", border_style);
+			popup_attach_park(src_wp);
+			return (CMD_RETURN_ERROR);
+		}
+		options_set_string(src_wp->options, "pane-active-border-style",
+		    0, "%s", border_style);
+	}
+	if (args_has(args, 'T')) {
+		title = format_single_from_target(item, args_get(args, 'T'));
+		format = format_quote_style(title);
+		options_set_number(src_wp->options, "pane-border-status",
+		    PANE_STATUS_TOP);
+		options_set_string(src_wp->options, "pane-border-format", 0,
+		    "%s", format);
+		free(format);
+		free(title);
+	}
+	src_wp->flags |= (PANE_STYLECHANGED|PANE_THEMECHANGED);
+	return (CMD_RETURN_NORMAL);
+}
+
 static enum cmd_retval
 cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 {
@@ -457,6 +515,7 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 	struct winlink		*wl;
 	struct window		*w;
 	struct window_pane	*wp, *new_wp = NULL;
+	struct window_pane	*src_wp = NULL;
 	struct spawn_context	 sc = { 0 };
 	struct layout_cell	*lc = NULL;
 	struct layout_geometry	 lg;
@@ -485,8 +544,21 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 
 	if (args_has(args, 'C')) {
 		if (w->modal != NULL)
-			server_kill_pane(w->modal);
+			popup_attach_close(w->modal);
 		return (CMD_RETURN_NORMAL);
+	}
+	if ((value = args_get(args, 'p')) != NULL) {
+		if (count != 0) {
+			cmdq_error(item, "no command allowed with -p");
+			return (CMD_RETURN_ERROR);
+		}
+		if (cmd_find_target(&fs, item, value, CMD_FIND_PANE, 0) != 0)
+			return (CMD_RETURN_ERROR);
+		src_wp = popup_attach_resolve(fs.wp);
+		if (src_wp == w->modal && popup_attach_is_borrowed(src_wp)) {
+			popup_attach_park(src_wp);
+			return (CMD_RETURN_NORMAL);
+		}
 	}
 	if (tc->flags & CLIENT_CONTROL)
 		return (CMD_RETURN_NORMAL);
@@ -546,13 +618,13 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 		lg.xoff++;
 		lg.yoff++;
 	}
+	if (src_wp != NULL)
+		return (cmd_display_popup_attach(item, args, w, wp, src_wp, &lg,
+		    lines));
 
-	window_push_zoom(w, 0, 1);
 	lc = layout_floating_pane(w, wp, &lg);
-	if (lc == NULL) {
-		window_pop_zoom(w);
+	if (lc == NULL)
 		goto out;
-	}
 
 	sc.item = item;
 	sc.s = s;
@@ -562,7 +634,8 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 	sc.lc = lc;
 	sc.idx = -1;
 	sc.cwd = args_get(args, 'd');
-	sc.flags = (SPAWN_FLOATING|SPAWN_MODAL|SPAWN_FLOATOVERZOOM);
+	sc.flags = (SPAWN_FLOATING|SPAWN_MODAL|SPAWN_FLOATOVERZOOM|
+	    SPAWN_DEFERDRAW);
 
 	if (count != 1 || *args_string(args, 0) != '\0')
 		args_to_vector(args, &sc.argc, &sc.argv);
@@ -578,10 +651,8 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 		cmdq_error(item, "create pane failed: %s", cause);
 		free(cause);
 		cause = NULL;
-		window_pop_zoom(w);
 		goto fail;
 	}
-	window_pop_zoom(w);
 	new_wp->flags |= PANE_CAPTUREALLKEYS;
 	if (!args_has(args, 'E'))
 		new_wp->flags |= PANE_CLOSEONCANCEL;
@@ -608,8 +679,9 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 		}
 		options_set_string(new_wp->options, "window-active-style", 0,
 		    "%s", style);
-		new_wp->flags |= (PANE_REDRAW|PANE_STYLECHANGED|
-		    PANE_THEMECHANGED);
+		new_wp->flags |= (PANE_STYLECHANGED|PANE_THEMECHANGED);
+		if (~new_wp->flags & PANE_DEFERDRAW)
+			new_wp->flags |= PANE_REDRAW;
 	}
 	if (border_style != NULL) {
 		if (options_set_string(new_wp->options, "pane-border-style", 0,
@@ -642,7 +714,7 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 	}
 
 	new_wp->wait_item = item;
-	server_redraw_session(s);
+	window_redraw_new_floating_pane(new_wp);
 	if (sc.argv != NULL)
 		cmd_free_argv(sc.argc, sc.argv);
 	environ_free(sc.environ);

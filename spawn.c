@@ -19,6 +19,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 
+#include <ctype.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -69,6 +70,85 @@ spawn_log(const char *from, struct spawn_context *sc)
 	else
 		xsnprintf(tmp, sizeof tmp, "wl=none wp0=none");
 	log_debug("%s: s=$%u %s idx=%d", from, s->id, tmp, sc->idx);
+}
+
+/*
+ * Shell builtins and reserved words which may also exist as programs but
+ * which a shell would not run from PATH or would run differently.
+ */
+static const char *spawn_shell_words[] = {
+	".", "alias", "bg", "builtin", "case", "cd", "command", "declare",
+	"do", "done", "echo", "elif", "else", "esac", "eval", "exec", "exit",
+	"export", "false", "fc", "fg", "fi", "for", "function", "getopts",
+	"hash", "if", "in", "jobs", "kill", "let", "local", "nocorrect",
+	"noglob", "printf", "pwd", "read", "readonly", "return", "select",
+	"set", "shift", "source", "test", "then", "time", "times", "trap",
+	"true", "type", "typeset", "ulimit", "umask", "unalias", "unset",
+	"until", "wait", "while"
+};
+
+/*
+ * Split a command into words if every shell would read it as the same list
+ * of literal words: unquoted words may only contain characters with no
+ * special meaning and quoted text must be in single quotes without
+ * backslashes. Returns NULL if the command needs a shell.
+ */
+static char **
+spawn_simple_argv(const char *cmd)
+{
+	const char	 *cp = cmd;
+	char		**argv = NULL, *word;
+	int		  argc = 0;
+	size_t		  len;
+	u_int		  i;
+
+	word = xmalloc(strlen(cmd) + 1);
+	for (;;) {
+		while (*cp == ' ' || *cp == '\t')
+			cp++;
+		if (*cp == '\0')
+			break;
+		len = 0;
+		while (*cp != '\0' && *cp != ' ' && *cp != '\t') {
+			if (*cp != '\'') {
+				if ((u_char)*cp >= 0x80)
+					goto fail;
+				if (!isalnum((u_char)*cp) &&
+				    strchr("+,-./:@_", *cp) == NULL)
+					goto fail;
+				word[len++] = *cp++;
+				continue;
+			}
+			/* Reject '' which some shells treat as a quote. */
+			if (cp != cmd && cp[-1] == '\'')
+				goto fail;
+			for (cp++; *cp != '\''; cp++) {
+				if (*cp == '\0' || *cp == '\\')
+					goto fail;
+				word[len++] = *cp;
+			}
+			cp++;
+		}
+		word[len] = '\0';
+		argv = xreallocarray(argv, argc + 2, sizeof *argv);
+		argv[argc++] = xstrdup(word);
+		argv[argc] = NULL;
+	}
+	if (argc == 0)
+		goto fail;
+	if (strchr(argv[0], '/') == NULL) {
+		for (i = 0; i < nitems(spawn_shell_words); i++) {
+			if (strcmp(argv[0], spawn_shell_words[i]) == 0)
+				goto fail;
+		}
+	}
+	free(word);
+	return (argv);
+
+fail:
+	free(word);
+	cmd_free_argv(argc, argv);
+	return (NULL);
 }
 
 static void
@@ -359,9 +439,11 @@ spawn_pane(struct spawn_context *sc, char **cause)
 	} else {
 		if (sc->lc == NULL) {
 			new_wp = window_add_pane(w, NULL, hlimit, sc->flags);
+			new_wp->flags |= PANE_SPAWNING;
 			layout_init(w, new_wp);
 		} else {
 			new_wp = window_add_pane(w, sc->wp0, hlimit, sc->flags);
+			new_wp->flags |= PANE_SPAWNING;
 			if (sc->flags & SPAWN_ZOOM)
 				layout_assign_pane(sc->lc, new_wp, 1);
 			else
@@ -373,11 +455,11 @@ spawn_pane(struct spawn_context *sc, char **cause)
 			new_wp->flags |= PANE_FLOATOVERZOOM;
 
 		/*
-		 * If window currently zoomed, window_set_active_pane calls
-		 * window_unzoom which it copies back the saved_layout_cell.
+		 * Only panes floating over a zoomed pane are created without
+		 * unzooming, and these also need a cell in the saved layout.
 		 */
 		if (w->flags & WINDOW_ZOOMED)
-			new_wp->saved_layout_cell = new_wp->layout_cell;
+			layout_save_floating_pane(new_wp, sc->wp0);
 		if (pane_command_prefix(sc, new_wp, &prefix_argc, &prefix_argv,
 		    cause) != 0)
 			goto fail;
@@ -458,6 +540,12 @@ spawn_pane(struct spawn_context *sc, char **cause)
 	log_debug("%s: cwd=%s", __func__, new_wp->cwd);
 	cmd_log_argv(new_wp->argc, new_wp->argv, "%s", __func__);
 	environ_log(child, "%s: environment ", __func__);
+
+	/*
+	 * The new process is started at the current size, so any resizes
+	 * still queued for an earlier process are no longer needed.
+	 */
+	window_pane_clear_resizes(new_wp, NULL);
 
 	/* Initialize the window size. */
 	memset(&ws, 0, sizeof ws);
@@ -571,6 +659,18 @@ spawn_pane(struct spawn_context *sc, char **cause)
 	}
 
 	/*
+	 * If one argument in a modal pane and it is a simple command, run it
+	 * directly to avoid starting the shell. If that fails (it may be a
+	 * shell function or not in PATH until the shell starts), fall back to
+	 * the shell.
+	 */
+	if (new_wp->argc == 1 && (sc->flags & SPAWN_MODAL)) {
+		argvp = spawn_simple_argv(new_wp->argv[0]);
+		if (argvp != NULL)
+			execvp(argvp[0], argvp);
+	}
+
+	/*
 	 * If one argument, pass it to $SHELL -c. Otherwise create a login
 	 * shell.
 	 */
@@ -593,7 +693,7 @@ spawn_pane(struct spawn_context *sc, char **cause)
 
 complete:
 	cmd_free_argv(prefix_argc, prefix_argv);
-	new_wp->flags &= ~PANE_EXITED;
+	new_wp->flags &= ~(PANE_EXITED|PANE_SPAWNING);
 	window_pane_utmp_add(new_wp);
 
 	sigprocmask(SIG_SETMASK, &oldset, NULL);
@@ -603,6 +703,8 @@ complete:
 
 	if (sc->flags & SPAWN_RESPAWN)
 		return (new_wp);
+	if ((sc->flags & SPAWN_DEFERDRAW) && (~sc->flags & SPAWN_EMPTY))
+		window_pane_defer_draw(new_wp);
 	if (sc->flags & SPAWN_MODAL) {
 		w->modal_last = w->active;
 		w->modal = new_wp;
@@ -767,10 +869,8 @@ spawn_editor(struct client *c, const char *buf, size_t len,
 	lg.sy = w->sy * 9 / 10;
 	lg.xoff = w->sx / 2 - lg.sx / 2;
 	lg.yoff = w->sy / 2 - lg.sy / 2;
-	window_push_zoom(w, 0, 1);
 	lc = layout_floating_pane(w, NULL, &lg);
 	if (lc == NULL) {
-		window_pop_zoom(w);
 		spawn_editor_free(es);
 		return (NULL);
 	}
@@ -794,11 +894,9 @@ spawn_editor(struct client *c, const char *buf, size_t len,
 	environ_free(env);
 	if (wp == NULL) {
 		free(cause);
-		window_pop_zoom(w);
 		spawn_editor_free(es);
 		return (NULL);
 	}
-	window_pop_zoom(w);
 	options_set_number(wp->options, "remain-on-exit", 0);
 	es->pid = wp->pid;
 	wp->editor = es;

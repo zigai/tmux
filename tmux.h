@@ -76,6 +76,7 @@ struct notifications;
 struct options;
 struct options_array_item;
 struct options_entry;
+struct popup_attach;
 struct program_status;
 struct program_status_forward;
 struct prompt;
@@ -1624,6 +1625,8 @@ struct window_pane {
 #define PANE_FLOATOVERZOOM 0x200000
 #define PANE_CLOSEONCANCEL 0x400000
 #define PANE_UTMP 0x800000
+#define PANE_SPAWNING 0x1000000
+#define PANE_DEFERDRAW 0x2000000
 
 	bitstr_t	*sync_dirty;
 	u_int		 sync_dirty_size;
@@ -1670,6 +1673,7 @@ struct window_pane {
 	struct window_pane_resizes resize_queue;
 	struct event	 resize_timer;
 	struct event	 sync_timer;
+	struct event	 defer_timer;
 
 	struct input_ctx *ictx;
 	struct notifications *notifications;
@@ -1714,6 +1718,8 @@ struct window_pane {
 	struct style	 scrollbar_style;
 
 	struct visible_ranges r;
+
+	struct popup_attach *popup_attach;
 
 	TAILQ_ENTRY(window_pane) entry;  /* link in list of all panes */
 	TAILQ_ENTRY(window_pane) sentry; /* link in list of last visited */
@@ -2924,6 +2930,7 @@ struct spawn_context {
 #define SPAWN_SPLIT 0x400
 #define SPAWN_MODAL 0x800
 #define SPAWN_FLOATOVERZOOM 0x1000
+#define SPAWN_DEFERDRAW 0x2000
 };
 
 /* Paste buffer. */
@@ -3093,6 +3100,7 @@ char		*format_single(struct cmdq_item *, const char *,
 char		*format_single_from_state(struct cmdq_item *, const char *,
 		    struct client *, struct cmd_find_state *);
 char		*format_single_from_target(struct cmdq_item *, const char *);
+char		*format_quote_style(const char *);
 struct format_tree *format_create_defaults(struct cmdq_item *, struct client *,
 		     struct session *, struct winlink *, struct window_pane *);
 struct format_tree *format_create_from_state(struct cmdq_item *,
@@ -4231,6 +4239,8 @@ struct window	*window_find_by_id(u_int);
 void		 window_update_activity(struct window *);
 struct window	*window_create(u_int, u_int, u_int, u_int);
 void		 window_pane_set_event(struct window_pane *);
+void		 window_pane_defer_draw(struct window_pane *);
+void		 window_pane_end_defer_draw(struct window_pane *);
 void		 window_pane_utmp_add(struct window_pane *);
 void		 window_pane_utmp_remove(struct window_pane *);
 void		 window_pane_wait_finish(struct window_pane *);
@@ -4247,6 +4257,7 @@ void		 window_fire_pane_moved(struct window_pane *, struct window *,
 		     int, struct window *, int);
 void		 window_update_focus(struct window *);
 void		 window_pane_update_focus(struct window_pane *);
+void		 window_redraw_active_style(struct window_pane *);
 void		 window_redraw_active_switch(struct window *,
 		     struct window_pane *);
 struct window_pane *window_add_pane(struct window *, struct window_pane *,
@@ -4255,6 +4266,7 @@ void		 window_resize(struct window *, u_int, u_int, int, int);
 void		 window_pane_send_resize(struct window_pane *, u_int, u_int);
 int		 window_zoom(struct window_pane *);
 int		 window_unzoom(struct window *, int);
+int		 window_pane_is_over_zoom(struct window_pane *);
 int		 window_active_pane_is_over_zoom(struct window *);
 struct window_pane *window_zoomed_pane(struct window *);
 int		 window_push_zoom(struct window *, int, int);
@@ -4352,6 +4364,8 @@ int		 window_pane_is_floating(struct window_pane *);
 int		 window_pane_is_floating_with_hidden(struct window_pane *);
 void		 window_redraw_floating_pane(struct window_pane *, int, int,
 		     int, int);
+void		 window_redraw_new_floating_pane(struct window_pane *);
+void		 window_redraw_removed_floating_pane(struct window_pane *);
 
 /* window-border.c */
 void		 window_set_fill_cells(struct window *);
@@ -4417,6 +4431,8 @@ struct layout_cell *layout_split_pane(struct window_pane *, enum layout_type,
 		     int, int);
 struct layout_cell *layout_floating_pane(struct window *, struct window_pane *,
 		     struct layout_geometry *);
+void		 layout_save_floating_pane(struct window_pane *,
+		     struct window_pane *);
 void		 layout_close_pane(struct window_pane *);
 int		 layout_spread_cell(struct window *, struct layout_cell *);
 void		 layout_spread_out(struct window_pane *);
@@ -4756,6 +4772,17 @@ int		 pane_command_prefix(struct spawn_context *,
     struct window_pane *,
     int *, char ***, char **);
 void		 pane_command_exec(struct window_pane *, int, char **);
+
+/* popup-attach.c */
+struct window_pane *popup_attach_resolve(struct window_pane *);
+int		 popup_attach_is_borrowed(struct window_pane *);
+int		 popup_attach_pane(struct window_pane *, struct window *,
+		     struct window_pane *, struct layout_geometry *, int,
+		     char **);
+void		 popup_attach_park(struct window_pane *);
+void		 popup_attach_close(struct window_pane *);
+void		 popup_attach_window_closed(struct window *);
+void		 popup_attach_pane_destroyed(struct window_pane *);
 
 /* spawn.c */
 struct winlink	*spawn_window(struct spawn_context *, char **);
