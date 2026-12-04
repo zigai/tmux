@@ -1,6 +1,7 @@
 """Decode native Kitty uploads and placements independently of tmux's image code."""
 
 import base64
+import zlib
 from image_terminal import Terminal
 
 # Diacritics giving placeholder rows, columns and image ID high bytes.
@@ -126,8 +127,11 @@ class KittyTerminal(Terminal):
         """Store a completed image or frame upload."""
         fields, self.upload = self.upload, None
         width, height = int(fields[b's']), int(fields[b'v'])
-        assert len(self.loading) == width * height * 4
-        image, data = int(fields[b'i']), bytes(self.loading)
+        raw = bytes(self.loading)
+        if fields.get(b'o') == b'z':
+            raw = zlib.decompress(raw)
+        assert len(raw) == width * height * 4
+        image, data = int(fields[b'i']), raw
         if fields.get(b'a', b't') == b't':
             self.images[image] = width, height, data
             self.frames[image] = [data]
