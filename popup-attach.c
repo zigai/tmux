@@ -177,12 +177,30 @@ popup_attach_park1(struct window_pane *wp, int closing)
 	struct popup_attach	*pa = wp->popup_attach;
 	struct window_pane	*ph = pa->placeholder;
 	struct window		*w = wp->window, *home_w = ph->window;
+	int			 over_zoom, unzoomed = 0;
+	int			 active = (wp == w->active);
 
-	window_push_zoom(w, 0, wp->flags & PANE_FLOATOVERZOOM);
+	over_zoom = window_pane_is_over_zoom(wp) &&
+	    window_count_panes(w, 1) > 2;
+	if (!over_zoom) {
+		unzoomed = window_push_zoom(w, 0,
+		    wp->flags & PANE_FLOATOVERZOOM);
+	}
+	if (!closing && !unzoomed)
+		window_redraw_removed_floating_pane(wp);
 	server_client_remove_pane(wp);
 	layout_close_pane(wp);
 	popup_attach_unlink(w, wp);
-	window_pop_zoom(w);
+	if (!TAILQ_EMPTY(&w->panes)) {
+		if (over_zoom) {
+			if (!window_pane_is_visible(w->active)) {
+				window_unzoom(w, 1);
+				window_zoom(w->active);
+				unzoomed = 1;
+			}
+		} else
+			window_pop_zoom(w);
+	}
 
 	popup_attach_restore(pa);
 	wp->popup_attach = ph->popup_attach = NULL;
@@ -201,8 +219,10 @@ popup_attach_park1(struct window_pane *wp, int closing)
 	if (TAILQ_EMPTY(&w->panes)) {
 		server_kill_window(w, 1);
 		recalculate_sizes();
-	} else
+	} else if (unzoomed)
 		popup_attach_redraw(w);
+	else if (active && w->active != NULL)
+		window_redraw_active_style(w->active);
 }
 
 /* Return the borrowed pane if wp is a placeholder, otherwise wp. */
@@ -275,28 +295,28 @@ popup_attach_pane(struct window_pane *wp, struct window *w,
 	ph->popup_attach = wp->popup_attach = pa;
 	pa->placeholder = ph;
 
-	window_push_zoom(w, 0, 1);
 	lc = layout_floating_pane(w, over, lg);
 	wp->window = w;
 	options_set_parent(wp->options, w->options);
 	wp->flags &= ~POPUP_ATTACH_FLAGS;
 	wp->flags |= (PANE_FLOATOVERZOOM|flags);
-	wp->flags |= (PANE_REDRAW|PANE_STYLECHANGED|PANE_THEMECHANGED);
+	wp->flags |= (PANE_STYLECHANGED|PANE_THEMECHANGED);
 	TAILQ_INSERT_TAIL(&w->panes, wp, entry);
 	TAILQ_INSERT_HEAD(&w->z_index, wp, zentry);
 	layout_assign_pane(lc, wp, 0);
+	if (w->flags & WINDOW_ZOOMED)
+		layout_save_floating_pane(wp, over);
 	colour_palette_from_option(&wp->palette, wp->options);
 	w->modal_last = w->active;
 	w->modal = wp;
 	window_redraw_active_switch(w, wp);
 	window_set_active_pane(w, wp, 1);
-	window_pop_zoom(w);
 	redraw_invalidate_scene(w);
 
 	events_fire_window("window-layout-changed", home_w);
 	events_fire_window("window-layout-changed", w);
 	popup_attach_redraw(home_w);
-	popup_attach_redraw(w);
+	window_redraw_new_floating_pane(wp);
 	return (0);
 }
 

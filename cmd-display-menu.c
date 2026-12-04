@@ -501,7 +501,7 @@ cmd_display_popup_attach(struct cmdq_item *item, struct args *args,
 		free(format);
 		free(title);
 	}
-	src_wp->flags |= (PANE_REDRAW|PANE_STYLECHANGED|PANE_THEMECHANGED);
+	src_wp->flags |= (PANE_STYLECHANGED|PANE_THEMECHANGED);
 	return (CMD_RETURN_NORMAL);
 }
 
