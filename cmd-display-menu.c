@@ -620,6 +620,7 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 	}
 
 	new_wp->wait_item = item;
+	window_pane_defer_draw(new_wp);
 	if (unzoomed)
 		server_redraw_session(s);
 	else

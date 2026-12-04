@@ -819,6 +819,15 @@ redraw_mark_pane_borders(struct redraw_build_ctx *bctx, struct window_pane *wp,
 	redraw_mark_border_arrows(bctx, wp, left, right, top, bottom);
 }
 
+/* Is this pane drawn? A visible pane may still be waiting to be drawn. */
+static int
+redraw_pane_is_drawn(struct window_pane *wp)
+{
+	if (wp->flags & PANE_DEFERDRAW)
+		return (0);
+	return (window_pane_is_visible(wp));
+}
+
 /*
  * Mark an entire pane in the build grid. Floating panes overwrite anything
  * already below them.
@@ -829,7 +838,7 @@ redraw_mark_pane(struct redraw_build_ctx *bctx, struct window_pane *wp)
 	struct style	*sb_style = &wp->scrollbar_style;
 	int		 sb_w = 0, sb_left = 0, overlay = 0;
 
-	if (!window_pane_is_visible(wp))
+	if (!redraw_pane_is_drawn(wp))
 		return;
 
 	if (window_pane_scrollbar_visible(wp)) {
@@ -1952,6 +1961,8 @@ redraw_draw(struct client *c, struct window_pane *wp, int flags)
 
 	if (c->flags & CLIENT_SUSPENDED)
 		return;
+	if (wp != NULL && (wp->flags & PANE_DEFERDRAW))
+		return;
 
 	if (flags & REDRAW_STATUS) {
 		if (c->message_string != NULL)
@@ -2029,7 +2040,7 @@ redraw_draw(struct client *c, struct window_pane *wp, int flags)
 			screen_write_sync_clear_dirty(wp);
 		} else {
 			TAILQ_FOREACH(loop, &scene->w->panes, entry) {
-				if (!window_pane_is_visible(loop))
+				if (!redraw_pane_is_drawn(loop))
 					continue;
 				if (loop->base.mode & MODE_SYNC)
 					screen_write_stop_sync(loop);
@@ -2059,7 +2070,7 @@ redraw_draw(struct client *c, struct window_pane *wp, int flags)
 			redraw_draw_pane_prompt(&dctx, wp);
 		else {
 			TAILQ_FOREACH(loop, &scene->w->panes, entry) {
-				if (window_pane_is_visible(loop))
+				if (redraw_pane_is_drawn(loop))
 					redraw_draw_pane_prompt(&dctx, loop);
 			}
 		}

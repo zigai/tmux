@@ -1674,6 +1674,8 @@ window_pane_destroy(struct window_pane *wp)
 		event_del(&wp->resize_timer);
 	if (event_initialized(&wp->sync_timer))
 		event_del(&wp->sync_timer);
+	if (event_initialized(&wp->defer_timer))
+		event_del(&wp->defer_timer);
 	if (event_initialized(&wp->sb_auto_timer))
 		event_del(&wp->sb_auto_timer);
 	window_pane_clear_resizes(wp, NULL);
@@ -1726,6 +1728,8 @@ window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
 			control_write_output(c, wp);
 	}
 	input_parse_pane(wp);
+	if ((wp->flags & PANE_DEFERDRAW) && (~wp->base.mode & MODE_SYNC))
+		window_pane_end_defer_draw(wp);
 	bufferevent_disable(wp->event, EV_READ);
 }
 
@@ -1857,6 +1861,7 @@ window_pane_set_mode(struct window_pane *wp, struct window_pane *swp,
 	}
 	wme->kill = args != NULL ? args_has(args, 'k') : 0;
 	wp->screen = wme->screen;
+	window_pane_end_defer_draw(wp);
 
 	wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR|PANE_CHANGED);
 	layout_fix_panes(w, NULL);
@@ -3080,6 +3085,7 @@ void
 window_redraw_floating_pane(struct window_pane *wp, int oxoff, int oyoff,
     int osx, int osy)
 {
+	window_pane_end_defer_draw(wp);
 	window_damage_floating_pane(wp, oxoff, oyoff, osx, osy);
 	window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx, wp->sy);
 	server_status_window(wp->window);
@@ -3098,7 +3104,10 @@ window_redraw_new_floating_pane(struct window_pane *wp)
 
 	if (wp == w->active && lastwp != NULL)
 		window_redraw_active_style(lastwp);
-	window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx, wp->sy);
+	if (~wp->flags & PANE_DEFERDRAW) {
+		window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx,
+		    wp->sy);
+	}
 	server_redraw_window_borders(w);
 	server_status_window(w);
 }
@@ -3113,4 +3122,54 @@ window_redraw_removed_floating_pane(struct window_pane *wp)
 	window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx, wp->sy);
 	server_redraw_window_borders(wp->window);
 	server_status_window(wp->window);
+}
+
+static void
+window_pane_defer_callback(__unused int fd, __unused short events, void *arg)
+{
+	struct window_pane	*wp = arg;
+
+	log_debug("%%%u defer timer expired", wp->id);
+	window_pane_end_defer_draw(wp);
+}
+
+/*
+ * Do not draw a new pane until its command writes something, it exits or a
+ * short time passes, so it is not first shown empty and then drawn again.
+ */
+void
+window_pane_defer_draw(struct window_pane *wp)
+{
+	struct timeval	tv = { .tv_usec = 30000 };
+
+	if (wp->fd == -1)
+		return;
+	wp->flags |= PANE_DEFERDRAW;
+	if (!event_initialized(&wp->defer_timer))
+		evtimer_set(&wp->defer_timer, window_pane_defer_callback, wp);
+	evtimer_add(&wp->defer_timer, &tv);
+	redraw_invalidate_scene(wp->window);
+}
+
+/* Start drawing a pane whose drawing was deferred. */
+void
+window_pane_end_defer_draw(struct window_pane *wp)
+{
+	struct window	*w = wp->window;
+
+	if (~wp->flags & PANE_DEFERDRAW)
+		return;
+	log_debug("%%%u ending deferred draw", wp->id);
+	wp->flags &= ~PANE_DEFERDRAW;
+	if (event_initialized(&wp->defer_timer))
+		evtimer_del(&wp->defer_timer);
+
+	redraw_invalidate_scene(w);
+	if (window_pane_is_floating(wp)) {
+		window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx,
+		    wp->sy);
+		server_redraw_window_borders(w);
+		server_status_window(w);
+	} else
+		server_redraw_window(w);
 }

@@ -297,6 +297,8 @@ cmd_split_window_exec(struct cmd *self, struct cmdq_item *item)
 		cmd_find_from_winlink_pane(current, wl, new_wp, 0);
 
 	window_pop_zoom(w);
+	if (flags & SPAWN_MODAL)
+		window_pane_defer_draw(new_wp);
 	if (is_floating &&
 	    (~flags & SPAWN_SPLIT) &&
 	    (~w->flags & WINDOW_ZOOMED))
