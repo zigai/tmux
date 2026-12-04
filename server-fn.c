@@ -30,6 +30,7 @@
 
 static void	server_destroy_session_group(struct session *);
 static void	server_fire_pane_exit(const char *, struct window_pane *);
+static int	server_remove_pane(struct window_pane *);
 
 static void
 server_fire_pane_exit(const char *name, struct window_pane *wp)
@@ -218,27 +219,45 @@ server_lock_client(struct client *c)
 }
 
 /*
- * Remove a pane floating over a zoomed pane without unzooming, unless only one
- * pane would be left. If the next active pane is hidden, the zoom moves to it
- * as it would if the window was unzoomed and zoomed again.
+ * Remove a pane from its window. Returns 1 if the window has no panes left,
+ * otherwise redraws the window. A floating pane removed without changing the
+ * zoom only needs the area it covered redrawn.
  */
 static int
-server_remove_over_zoom_pane(struct window_pane *wp)
+server_remove_pane(struct window_pane *wp)
 {
 	struct window	*w = wp->window;
+	int		 unzoomed = 0, floating, active = (wp == w->active);
+	int		 over_zoom;
 
-	if (!window_pane_is_over_zoom(wp) || window_count_panes(w, 1) <= 2)
-		return (0);
-
+	over_zoom = window_pane_is_over_zoom(wp) &&
+	    window_count_panes(w, 1) > 2;
+	if (!over_zoom) {
+		unzoomed = window_push_zoom(w, 0,
+		    wp->flags & PANE_FLOATOVERZOOM);
+	}
+	floating = window_pane_is_floating(wp);
+	if (!unzoomed && floating)
+		window_redraw_removed_floating_pane(wp);
 	server_client_remove_pane(wp);
 	layout_close_pane(wp);
 	window_remove_pane(w, wp);
-	if (!window_pane_is_visible(w->active)) {
-		window_unzoom(w, 1);
-		window_zoom(w->active);
-	}
-	server_redraw_window(w);
-	return (1);
+	if (TAILQ_EMPTY(&w->panes))
+		return (1);
+
+	if (over_zoom) {
+		if (!window_pane_is_visible(w->active)) {
+			window_unzoom(w, 1);
+			window_zoom(w->active);
+			unzoomed = 1;
+		}
+	} else
+		window_pop_zoom(w);
+	if (unzoomed || !floating)
+		server_redraw_window(w);
+	else if (active && w->active != NULL)
+		window_redraw_active_style(w->active);
+	return (0);
 }
 
 void
@@ -249,14 +268,8 @@ server_kill_pane(struct window_pane *wp)
 	if (window_count_panes(w, 1) == 1) {
 		server_kill_window(w, 1);
 		recalculate_sizes();
-	} else if (!server_remove_over_zoom_pane(wp)) {
-		window_push_zoom(w, 0, wp->flags & PANE_FLOATOVERZOOM);
-		server_client_remove_pane(wp);
-		layout_close_pane(wp);
-		window_remove_pane(w, wp);
-		window_pop_zoom(w);
-		server_redraw_window(w);
-	}
+	} else
+		server_remove_pane(wp);
 }
 
 void
@@ -444,25 +457,15 @@ server_destroy_pane(struct window_pane *wp, int notify)
 		screen_reset_pointer_shapes(&wp->base);
 
 		wp->flags |= PANE_REDRAW;
+		window_pane_end_defer_draw(wp);
 		return;
 	}
 
 	if (notify)
 		server_fire_pane_exit("pane-exited", wp);
 
-	if (server_remove_over_zoom_pane(wp))
-		return;
-	window_push_zoom(w, 0, wp->flags & PANE_FLOATOVERZOOM);
-	server_client_remove_pane(wp);
-	layout_close_pane(wp);
-	window_remove_pane(w, wp);
-
-	if (TAILQ_EMPTY(&w->panes))
+	if (server_remove_pane(wp))
 		server_kill_window(w, 1);
-	else {
-		window_pop_zoom(w);
-		server_redraw_window(w);
-	}
 }
 
 static void

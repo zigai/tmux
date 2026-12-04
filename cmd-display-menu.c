@@ -637,7 +637,8 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 	}
 
 	new_wp->wait_item = item;
-	server_redraw_session(s);
+	window_pane_defer_draw(new_wp);
+	window_redraw_new_floating_pane(new_wp);
 	if (sc.argv != NULL)
 		cmd_free_argv(sc.argc, sc.argv);
 	environ_free(sc.environ);

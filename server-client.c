@@ -2553,6 +2553,8 @@ server_client_reset_state(struct client *c)
 				r = window_visible_ranges(wp, cx, cy, 1, NULL);
 				if (!window_position_is_visible(r, cx))
 					cursor = 0;
+				if (wp->flags & PANE_DEFERDRAW)
+					cursor = 0;
 
 				if (window_pane_scrollbar_overlay_visible(wp)) {
 					sb_w = wp->scrollbar_style.width;

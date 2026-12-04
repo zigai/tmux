@@ -1625,6 +1625,7 @@ struct window_pane {
 #define PANE_CLOSEONCANCEL 0x400000
 #define PANE_UTMP 0x800000
 #define PANE_SPAWNING 0x1000000
+#define PANE_DEFERDRAW 0x2000000
 
 	bitstr_t	*sync_dirty;
 	u_int		 sync_dirty_size;
@@ -1671,6 +1672,7 @@ struct window_pane {
 	struct window_pane_resizes resize_queue;
 	struct event	 resize_timer;
 	struct event	 sync_timer;
+	struct event	 defer_timer;
 
 	struct input_ctx *ictx;
 	struct notifications *notifications;
@@ -4232,6 +4234,8 @@ struct window	*window_find_by_id(u_int);
 void		 window_update_activity(struct window *);
 struct window	*window_create(u_int, u_int, u_int, u_int);
 void		 window_pane_set_event(struct window_pane *);
+void		 window_pane_defer_draw(struct window_pane *);
+void		 window_pane_end_defer_draw(struct window_pane *);
 void		 window_pane_utmp_add(struct window_pane *);
 void		 window_pane_utmp_remove(struct window_pane *);
 void		 window_pane_wait_finish(struct window_pane *);
@@ -4248,6 +4252,7 @@ void		 window_fire_pane_moved(struct window_pane *, struct window *,
 		     int, struct window *, int);
 void		 window_update_focus(struct window *);
 void		 window_pane_update_focus(struct window_pane *);
+void		 window_redraw_active_style(struct window_pane *);
 void		 window_redraw_active_switch(struct window *,
 		     struct window_pane *);
 struct window_pane *window_add_pane(struct window *, struct window_pane *,
@@ -4354,6 +4359,8 @@ int		 window_pane_is_floating(struct window_pane *);
 int		 window_pane_is_floating_with_hidden(struct window_pane *);
 void		 window_redraw_floating_pane(struct window_pane *, int, int,
 		     int, int);
+void		 window_redraw_new_floating_pane(struct window_pane *);
+void		 window_redraw_removed_floating_pane(struct window_pane *);
 
 /* window-border.c */
 void		 window_set_fill_cells(struct window *);
