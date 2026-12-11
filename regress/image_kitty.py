@@ -1,6 +1,7 @@
 """Decode native Kitty uploads and placements independently of tmux's image code."""
 
 import base64
+import os
 import zlib
 from image_terminal import Terminal
 
@@ -48,6 +49,7 @@ class KittyTerminal(Terminal):
         self.frame_uploads = 0
         self.switches = []
         self.commands = []
+        self.shm_names = []
         self.scroll_images = scroll_images
 
     def apc(self, data):
@@ -69,7 +71,9 @@ class KittyTerminal(Terminal):
         elif action in (b't', b'f'):
             assert sep and len(payload) <= 4096, (fields, len(payload))
             assert image and fields[b'f'] == b'32', fields
-            assert fields[b'q'] == b'2', fields
+            # Shared memory uploads ask for a reply once read.
+            assert fields.get(b'q') == (None if fields.get(b't') == b's'
+                else b'2'), fields
             if action == b't':
                 assert image not in self.images, image
             else:
@@ -78,6 +82,14 @@ class KittyTerminal(Terminal):
                 assert b'r' in fields or fields[b'z'] == b'-1', fields
             self.upload = fields
             self.loading = bytearray(base64.b64decode(payload, validate=True))
+            if fields.get(b't') == b's':
+                # Read and remove shared memory, as the terminal does.
+                assert b'm' not in fields, fields
+                self.shm_names.append(self.loading.decode())
+                path = '/dev/shm' + self.shm_names[-1]
+                with open(path, 'rb') as f:
+                    self.loading = bytearray(f.read())
+                os.unlink(path)
             if fields.get(b'm', b'0') == b'0':
                 self.loaded()
         elif action == b'p' and fields.get(b'U') == b'1':
@@ -91,9 +103,12 @@ class KittyTerminal(Terminal):
             width, height, _ = self.images[image]
             x, y, w, h = [int(fields[key]) for key in (b'x', b'y', b'w', b'h')]
             assert 0 <= x < x + w <= width and 0 <= y < y + h <= height
-            c, r = int(fields[b'c']), int(fields[b'r'])
-            # Equal aspect ratios avoid Kitty's letterboxing rule.
-            assert w * r * self.ch == h * c * self.cw, fields
+            # Without a size in cells, the pixels are shown unscaled.
+            assert (b'c' in fields) == (b'r' in fields), fields
+            if b'c' in fields:
+                c, r = int(fields[b'c']), int(fields[b'r'])
+                # Equal aspect ratios avoid Kitty's letterboxing rule.
+                assert w * r * self.ch == h * c * self.cw, fields
             self.placements[image, placement] = dict(fields,
                 dst_x=self.x, dst_y=self.y)
         elif action == b'a':
@@ -166,7 +181,11 @@ class KittyTerminal(Terminal):
             fields = self.placements[key]
             width, height, data = self.images[key[0]]
             sx, sy, w, h = [int(fields[k]) for k in (b'x', b'y', b'w', b'h')]
-            dw, dh = int(fields[b'c']) * self.cw, int(fields[b'r']) * self.ch
+            if b'c' in fields:
+                dw = int(fields[b'c']) * self.cw
+                dh = int(fields[b'r']) * self.ch
+            else:
+                dw, dh = w, h
             dx, dy = fields['dst_x'] * self.cw, fields['dst_y'] * self.ch
             for y in range(dh):
                 for x in range(dw):

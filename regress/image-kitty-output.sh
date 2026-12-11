@@ -9,7 +9,10 @@ export PATH TERM
 command -v python3 >/dev/null || exit 101
 
 python3 -B - "$TEST_TMUX" <<'PY'
+import glob
 import os
+import re
+import subprocess
 import sys
 from image_test import image_test, kitty, sixel
 from image_kitty import KittyTerminal
@@ -150,6 +153,109 @@ with image_test(sys.argv[1]) as test:
     test.redraw()
     terminal.feed(client.data)
     terminal.check(rectangle(green))
+
+# Pieces of an unscaled image kept around a popup start at their source pixel
+# offsets, including the partial last row and column of cells.
+with image_test(sys.argv[1]) as test:
+    client = test.attach(kitty_graphics=True)
+    terminal = KittyTerminal()
+    w, h = 36, 44
+    gradient = {(x, y): (x * 7, y * 5, 128) for y in range(h) for x in range(w)}
+    test.emit(b'\033[2;2H' + kitty('a=T,i=1,f=32,s=%d,v=%d,C=1' % (w, h),
+        bytes(v for y in range(h) for x in range(w)
+            for v in (*gradient[x, y], 255))))
+    shown = {(x + 8, y + 16): c for (x, y), c in gradient.items()}
+    terminal.feed(client.data)
+    terminal.check(shown)
+    client.clear()
+    # The command waits for the popup to close.
+    popup = subprocess.Popen(test.server + ['display-popup', '-c', client.name,
+        '-B', '-x2', '-y3', '-w2', '-h1', 'sleep 10'])
+    client.read(0.5)
+    terminal.feed(client.data)
+    terminal.check({(x, y): c for (x, y), c in shown.items()
+        if not (16 <= x < 32 and 32 <= y < 48)})
+    client.clear()
+    test.run('display-popup', '-c', client.name, '-C')
+    popup.wait(5)
+    client.read(0.5)
+    terminal.feed(client.data)
+    terminal.check(shown)
+
+# A terminal on the same host reads uploads from shared memory, and images
+# at its cell size are placed without scaling, including partial cells.
+# Shared memory objects are only visible as files on some systems.
+if os.path.isdir('/dev/shm'):
+    with image_test(sys.argv[1]) as test:
+        client = test.attach(kitty_graphics=True, kitty_shm=True)
+        terminal = KittyTerminal()
+        pid = test.run('display-message', '-p', '#{pid}')
+        shm = '/dev/shm/tmux-kitty-%s-*' % pid
+        test.emit(
+            kitty('a=T,i=1,f=32,s=12,v=20,C=1', bytes((*red, 255)) * 240))
+        terminal.feed(client.data)
+        terminal.check(rectangle(red, w=12, h=20))
+        assert terminal.uploads == 1 and len(terminal.shm_names) == 1
+        placements = [fields for fields in terminal.commands
+            if fields.get(b'a') == b'p']
+        assert placements and all(b'c' not in fields for fields in placements), \
+            placements
+        # A replacement is shown before the image it replaces is deleted.
+        start = len(terminal.commands)
+        test.emit(b'\033[H' +
+            kitty('a=T,i=1,f=32,s=12,v=20,C=1', bytes((*blue, 255)) * 240))
+        terminal.feed(client.data)
+        terminal.check(rectangle(blue, w=12, h=20))
+        actions = [fields.get(b'a') for fields in terminal.commands[start:]]
+        assert actions[:2] == [b't', b'p'] and b'd' in actions, actions
+        assert len(terminal.shm_names) == 2 and not glob.glob(shm)
+        # Objects the terminal has not read are removed on detach.
+        test.emit(b'\033[H' +
+            kitty('a=T,i=1,f=32,s=12,v=20,C=1', bytes((*green, 255)) * 240))
+        assert glob.glob(shm), 'upload not sent in shared memory'
+        test.run('detach-client', '-t', client.name)
+        try:
+            client.read(0.5)
+        except RuntimeError as error:
+            assert str(error) == 'attached client exited', error
+        assert not glob.glob(shm), glob.glob(shm)
+        assert not glob.glob('/dev/shm/tmux-kitty-probe-%s-*' % pid)
+
+    # Once the terminal replies to uploads, drawing waits until it has read
+    # the last one, so no unread upload is removed to make room.
+    def frame(colour):
+        return b'\033[H' + kitty('a=T,i=1,f=32,s=12,v=20,C=1',
+            bytes((*colour, 255)) * 240)
+
+    def sent(data):
+        return re.findall(rb'\033_Ga=t,t=s,[^;]*?i=(\d+)', data)
+
+    with image_test(sys.argv[1]) as test:
+        client = test.attach(kitty_graphics=True, kitty_shm=True)
+        terminal = KittyTerminal()
+        pid = test.run('display-message', '-p', '#{pid}')
+        shm = '/dev/shm/tmux-kitty-%s-*' % pid
+        test.emit(frame(red))
+        terminal.feed(client.data)
+        os.write(client.fd, b'\033_Gi=%s;OK\033\\' % sent(client.data)[0])
+        test.emit(frame(blue))
+        unread = bytes(client.data)
+        assert len(sent(unread)) == 1 and len(glob.glob(shm)) == 1, unread
+        test.emit(frame(green))
+        client.read(0.3)
+        assert not sent(client.data), 'drew before the last upload was read'
+        start = len(client.data)
+        terminal.feed(unread + client.data)
+        test.wait(lambda: sent(client.data[start:]))
+        client.read(0.2)
+        terminal.feed(client.data[start:])
+        terminal.check(rectangle(green, w=12, h=20))
+        # An upload the terminal failed to read is removed by tmux.
+        test.emit(frame(red))
+        assert glob.glob(shm)
+        os.write(client.fd, b'\033_Gi=%s;ENOENT:not found\033\\' %
+            sent(client.data)[0])
+        test.wait(lambda: not glob.glob(shm))
 
 # Graphics replies from the terminal are not passed to the pane as keys.
 with image_test(sys.argv[1]) as test:

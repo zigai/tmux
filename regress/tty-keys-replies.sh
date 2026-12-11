@@ -11,6 +11,7 @@ TERM=screen
 command -v python3 >/dev/null || exit 101
 
 python3 -B - "$TEST_TMUX" <<'PY'
+import base64
 import fcntl
 import os
 import re
@@ -78,6 +79,8 @@ def matches(name, value):
         return "dnd" in features
     if name.startswith("kitty-graphics"):
         return "kittygraphics" in features
+    if name.startswith("kitty-shm"):
+        return "kittyshm" in features
     if name == "kitty-keys":
         return "kittykeys" in features
     if name == "characters":
@@ -103,6 +106,8 @@ reports = [
     ("kitty-graphics-error", b"\033_Gi=31;EINVAL:invalid image data\033\\"),
     ("kitty-graphics-near-ok", b"\033_Gi=31;OKAY\033\\"),
     ("kitty-graphics-no-query", b""),
+    ("kitty-shm", b"\033_Gi=32;OK\033\\"),
+    ("kitty-shm-error", b"\033_Gi=32;ENOENT:No such file or directory\033\\"),
     ("characters", b"\033[8;17;61t"),
     ("pixels", b"\033[4;480;800t"),
 ]
@@ -111,6 +116,10 @@ cases = 0
 for name, report in reports:
     if name.startswith("kitty-graphics") and images is False and \
         name != "kitty-graphics-no-query":
+        continue
+    # The shared memory query needs a local shared memory object.
+    if name.startswith("kitty-shm") and (images is False or
+        not os.path.isdir("/dev/shm")):
         continue
     for prefixed in (False, True):
         deliveries = ["whole", "split", "bytewise"]
@@ -180,15 +189,22 @@ for name, report in reports:
                         assert query not in output, (context, "unexpected graphics query")
                     else:
                         assert query in output, (context, "missing graphics query")
+                probe = None
+                if name.startswith("kitty-shm"):
+                    probe = re.search(rb"\033_Gi=32,s=1,v=1,a=q,t=s,f=32;"
+                        rb"([A-Za-z0-9+/=]+)\033\\", output)
+                    assert probe, (context, "missing shared memory query")
+                    probe = "/dev/shm" + base64.b64decode(probe[1]).decode()
+                    assert os.path.exists(probe), (context, "missing probe")
                 baseline = state()
                 assert not matches(name, baseline), (context, baseline)
                 wire = (b"\033" if prefixed else b"") + report
                 if delivery == "invalid":
                     # A near match must fall back to ordinary key parsing,
-                    # except a graphics reply to anything but the query,
+                    # except a graphics reply to anything but the queries,
                     # which is consumed without enabling the feature.
                     if name == "kitty-graphics":
-                        wire = b"\033_Gi=32;OK\033\\"
+                        wire = b"\033_Gi=33;OK\033\\"
                     else:
                         wire = b"\033[?2026;5$y"
                 if delivery == "unanswered":
@@ -242,9 +258,13 @@ for name, report in reports:
                     if select.select([fd], [], [], .01)[0]:
                         output += os.read(fd, 65536)
                 actual = state()
+                # The reply ends the probe, whether or not it was read.
+                assert probe is None or not os.path.exists(probe), (
+                    context, "probe left behind")
                 if delivery in ("invalid", "expired", "unanswered") or \
                     name in ("kitty-graphics-disabled", "kitty-graphics-error",
-                             "kitty-graphics-near-ok", "kitty-graphics-no-query"):
+                             "kitty-graphics-near-ok", "kitty-graphics-no-query",
+                             "kitty-shm-error"):
                     assert actual == baseline, (context, "unexpected effect", actual)
                 else:
                     assert matches(name, actual), (context, "missing effect", actual)

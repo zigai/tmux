@@ -35,33 +35,15 @@
 
 /*
  * Read Kitty graphics commands and draw images on Kitty graphics clients.
- *
- * Each input parser keeps one unfinished command and its payload, and maps
- * application image IDs and numbers to internal image IDs. Payloads are sent
- * directly or read from a file. Once an upload is completed, it is stored as
- * an RGBA image. Each placement then uses a child image which also records the
- * placement's z-index.
- *
- * Output caches each image and placement separately for each client. Pixels
- * are scaled to the client's cell pixel size on upload and reused in redraws.
- * Each frame of an animated image is uploaded once as a gapless frame of the
- * same terminal image, and the terminal is told which frame to show when the
- * current frame changes, so playback timing stays with tmux.
- *
- * When a redraw is started, old rectangles overlapping the redraw area are
- * marked for deletion, then new rectangles are queued during redraw. At the
- * end, old rectangles are removed, new images uploaded and new placements
- * sent. If an upload would change the drawing order of overlapping images in
- * the same layer, all the affected images are deleted and uploaded again.
- *
- * When a redraw is started, old rectangles overlapping the redraw area are
- * marked for deletion, then new rectangles are queued during redraw. At the
- * end, old rectangles are removed, new images uploaded and new placements
- * sent. If an upload would change the drawing order of overlapping images in
- * the same layer, all the affected images are deleted and uploaded again.
  */
 
 #define KITTY_CHUNK_SIZE 3072
+
+/*
+ * Shared memory objects sent to the terminal, which unlinks them once read and
+ * replies. The oldest are unlinked by tmux in case the terminal never does.
+ */
+#define KITTY_SHM_SLOTS 64
 
 /* Default time to show a new frame, in milliseconds. */
 #define KITTY_FRAME_GAP 40
@@ -126,11 +108,14 @@ struct kitty_command {
 /* Usage hint for images which are only needed for a short time. */
 #define KITTY_HINT_TRANSIENT 0x1
 
-/* Image data being collected or read. */
+/* Image data being collected or read, or mapped from a file. */
 struct kitty_data {
 	u_char			*data;
 	size_t			 size;
 	size_t			 allocated;
+
+	void			*map;
+	size_t			 map_size;
 };
 
 /* State attached to an input parser. */
@@ -211,6 +196,7 @@ struct kitty_frame_cache {
 /* A full-resolution source image uploaded once for cropped placements. */
 struct kitty_source_cache {
 	u_int					root_id;
+	u_int					generation;
 	u_int					kitty_id;
 	u_int					src_w;
 	u_int					src_h;
@@ -255,6 +241,21 @@ struct kitty_placement_cache {
 	TAILQ_ENTRY(kitty_placement_cache)	entry;
 };
 
+/* A shared memory object sent to a terminal and the output it was sent in. */
+struct kitty_shm_slot {
+	char	*name;
+	u_int	 generation;
+	u_int	 id;
+	int	 transmit;
+	int	 replied;
+};
+
+/* A terminal image or placement to delete after new output is sent. */
+struct kitty_deferred {
+	u_int	image;
+	u_int	placement;
+};
+
 /* Image uploads and placements for one terminal. */
 struct kitty_output {
 	TAILQ_HEAD(, kitty_image_cache)		images;
@@ -262,6 +263,11 @@ struct kitty_output {
 	TAILQ_HEAD(, kitty_source_cache)	sources;
 	u_int					next_id;
 	int					changed;
+
+	struct kitty_shm_slot			shm[KITTY_SHM_SLOTS];
+	u_int					shm_next;
+	u_int					shm_generation;
+	int					shm_replies;
 };
 
 /* Information decoded from one placeholder cell, -1 if not given. */
@@ -281,6 +287,9 @@ struct kitty_cell {
 
 /* Next placement serial number, used to refer to parent placements. */
 static uint64_t kitty_next_serial;
+
+/* Next number for shared memory object names. */
+static u_int kitty_next_shm;
 
 /* Diacritics giving placeholder rows, columns and image ID high bytes. */
 static const u_int kitty_diacritics[] = {
@@ -360,6 +369,234 @@ kitty_get_output(struct tty *tty)
 	return (ko);
 }
 
+/* Remove a shared memory object, which the terminal may have done already. */
+static void
+kitty_shm_unlink(const char *name)
+{
+	if (shm_unlink(name) != 0 && errno != ENOENT)
+		log_debug("%s: failed to remove %s", __func__, name);
+}
+
+/* Forget a shared memory object, removing it if the terminal may not have. */
+static void
+kitty_shm_slot_free(struct kitty_shm_slot *slot, int remove)
+{
+	if (remove)
+		kitty_shm_unlink(slot->name);
+	free(slot->name);
+	slot->name = NULL;
+}
+
+/* Check whether a shared memory object has not been read and removed yet. */
+static int
+kitty_shm_exists(const char *name)
+{
+	int	fd;
+
+	fd = shm_open(name, O_RDONLY, 0);
+	if (fd == -1)
+		return (0);
+	close(fd);
+	return (1);
+}
+
+/* Create a shared memory object holding data. */
+static int
+kitty_shm_write(const char *name, const u_char *data, size_t size)
+{
+	size_t	done = 0;
+	ssize_t	n;
+	int	fd;
+
+	fd = shm_open(name, O_CREAT|O_EXCL|O_RDWR, 0600);
+	if (fd == -1) {
+		log_debug("%s: failed to create %s", __func__, name);
+		return (-1);
+	}
+
+	/*
+	 * Write rather than map the object, so a full file system is an error
+	 * instead of a fault.
+	 */
+	while (done < size) {
+		n = pwrite(fd, data + done, size - done, done);
+		if (n == -1 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			log_debug("%s: failed to write %s", __func__, name);
+			close(fd);
+			kitty_shm_unlink(name);
+			return (-1);
+		}
+		done += n;
+	}
+	close(fd);
+	return (0);
+}
+
+/* Send a shared memory object name as a base64 payload. */
+static void
+kitty_shm_put_name(struct tty *tty, const char *name)
+{
+	char	e[128];
+	int	elen;
+
+	elen = b64_ntop((const u_char *)name, strlen(name), e, sizeof e);
+	if (elen < 0)
+		fatalx("base64 encode failed");
+	tty_putn(tty, e, elen, 0);
+}
+
+/* Ask whether the terminal can read shared memory created by the server. */
+void
+kitty_shm_probe_send(struct tty *tty)
+{
+	static const u_char	pixel[4];
+	char			name[64];
+
+	kitty_shm_probe_free(tty);
+	xsnprintf(name, sizeof name, "/tmux-kitty-probe-%ld-%u",
+	    (long)getpid(), ++kitty_next_shm);
+	if (kitty_shm_write(name, pixel, sizeof pixel) != 0) {
+		tty->flags |= TTY_HAVEKITTYSHM;
+		return;
+	}
+	tty->kitty_shm_probe = xstrdup(name);
+
+	tty_puts(tty, "\033_Gi=32,s=1,v=1,a=q,t=s,f=32;");
+	kitty_shm_put_name(tty, name);
+	tty_puts(tty, "\033\\");
+}
+
+/* Remove the shared memory probe if it is still there. */
+void
+kitty_shm_probe_free(struct tty *tty)
+{
+	if (tty->kitty_shm_probe != NULL) {
+		kitty_shm_unlink(tty->kitty_shm_probe);
+		free(tty->kitty_shm_probe);
+		tty->kitty_shm_probe = NULL;
+	}
+}
+
+/*
+ * Send pixels in a shared memory object as one command, if the terminal can
+ * read it. Returns 0 if the pixels must be sent another way.
+ */
+static int
+kitty_send_shm(struct tty *tty, char action, u_int format, u_int w, u_int h,
+    u_int id, const char *extra, const u_char *pixels, size_t total)
+{
+	struct kitty_output	*ko = kitty_get_output(tty);
+	struct kitty_shm_slot	*slot = &ko->shm[ko->shm_next];
+	char			 name[64], s[256];
+
+	if (tty->term == NULL || (~tty->term->flags & TERM_KITTYSHM))
+		return (0);
+
+	/*
+	 * An object sent in this output may not have been read yet, so never
+	 * remove one to make room.
+	 */
+	if (slot->name != NULL) {
+		if (slot->generation == ko->shm_generation)
+			return (0);
+		kitty_shm_slot_free(slot, 1);
+	}
+
+	xsnprintf(name, sizeof name, "/tmux-kitty-%ld-%u", (long)getpid(),
+	    ++kitty_next_shm);
+	if (kitty_shm_write(name, pixels, total) != 0)
+		return (0);
+	slot->name = xstrdup(name);
+	slot->generation = ko->shm_generation;
+	slot->id = id;
+	slot->transmit = (action == 't');
+	slot->replied = 0;
+	ko->shm_next = (ko->shm_next + 1) % KITTY_SHM_SLOTS;
+
+	/* Ask for a reply, which tells when the object has been read. */
+	xsnprintf(s, sizeof s, "\033_Ga=%c,t=s,f=%u,s=%u,v=%u,i=%u%s;",
+	    action, format, w, h, id, extra);
+	tty->flags |= TTY_NOBLOCK;
+	tty_puts(tty, s);
+	kitty_shm_put_name(tty, name);
+	tty_puts(tty, "\033\\");
+	return (1);
+}
+
+/*
+ * Handle the terminal's reply to a shared memory upload. An object the
+ * terminal has not removed is removed if it failed, or kept until its slot is
+ * reused if not, in case the reply was meant for an earlier output.
+ */
+void
+kitty_shm_reply(struct tty *tty, const char *buf, size_t len)
+{
+	struct kitty_output	*ko = tty->image_data;
+	struct kitty_shm_slot	*slot;
+	char			*copy, *id, *message;
+	const char		*errstr;
+	u_int			 n, i;
+
+	if (ko == NULL)
+		return;
+	copy = xstrndup(buf, len);
+	message = strchr(copy, ';');
+	if (message == NULL || strncmp(copy, "i=", 2) != 0)
+		goto out;
+	*message++ = '\0';
+	id = copy + 2;
+	id[strcspn(id, ",")] = '\0';
+	n = strtonum(id, 1, UINT_MAX, &errstr);
+	if (errstr != NULL)
+		goto out;
+
+	/* Replies come in order, so this is the oldest object for the image. */
+	for (i = 0; i < KITTY_SHM_SLOTS; i++) {
+		slot = &ko->shm[(ko->shm_next + i) % KITTY_SHM_SLOTS];
+		if (slot->name == NULL || slot->replied || slot->id != n)
+			continue;
+		if (!kitty_shm_exists(slot->name))
+			kitty_shm_slot_free(slot, 0);
+		else if (strcmp(message, "OK") != 0)
+			kitty_shm_slot_free(slot, 1);
+		else
+			slot->replied = 1;
+		ko->shm_replies = 1;
+		break;
+	}
+out:
+	free(copy);
+}
+
+/*
+ * Check whether the terminal has not yet read an upload from an earlier
+ * output, so drawing should wait. Only terminals which have replied to an
+ * upload are waited for.
+ */
+int
+kitty_busy(struct tty *tty)
+{
+	struct kitty_output	*ko = tty->image_data;
+	struct kitty_shm_slot	*slot;
+	u_int			 i;
+
+	if (ko == NULL || !ko->shm_replies)
+		return (0);
+	for (i = 0; i < KITTY_SHM_SLOTS; i++) {
+		slot = &ko->shm[i];
+		if (slot->name == NULL ||
+		    !slot->transmit ||
+		    slot->replied ||
+		    slot->generation == ko->shm_generation)
+			continue;
+		if (kitty_shm_exists(slot->name))
+			return (1);
+	}
+	return (0);
+}
+
 /* Delete a Kitty image and its placements. */
 static void
 kitty_delete(struct tty *tty, u_int id)
@@ -421,6 +658,22 @@ kitty_get_image(struct tty *tty, struct image *im, uint64_t index)
 	return (entry);
 }
 
+/*
+ * Check whether an image is drawn with one source pixel for each terminal
+ * pixel, so its source pixels can be placed without scaling.
+ */
+static int
+kitty_is_native(struct image_geom *ig, struct kitty_image_cache *entry)
+{
+	if (ig->canvas_xoff != 0 || ig->canvas_yoff != 0)
+		return (0);
+	if (ig->canvas_width != (uint64_t)ig->sx * entry->xpixel ||
+	    ig->canvas_height != (uint64_t)ig->sy * entry->ypixel)
+		return (0);
+	return (fabs(ig->scaled_width - ig->src_w) < 1.0 &&
+	    fabs(ig->scaled_height - ig->src_h) < 1.0);
+}
+
 /* Send a rectangle of the cached output pixels. */
 static void
 kitty_send_placement(struct tty *tty, struct kitty_image_cache *entry,
@@ -428,24 +681,48 @@ kitty_send_placement(struct tty *tty, struct kitty_image_cache *entry,
 {
 	struct image		*im;
 	struct image_geom	*ig;
-	char			 s[256], z[32] = "";
+	char			 s[256], z[32] = "", cells[32] = "";
 	u_int			 px, py, w, h, px1, py1;
+	uint64_t		 x0, y0, x1, y1;
 
+	xsnprintf(cells, sizeof cells, ",c=%u,r=%u", kpl->w, kpl->h);
 	if (entry->source != NULL) {
 		im = image_find(entry->image_id);
 		if (im == NULL)
 			return;
 		ig = image_get_geometry(im);
-		px = ig->src_x +
-		    (u_int)(((uint64_t)kpl->src_x * ig->src_w) / ig->sx);
-		py = ig->src_y +
-		    (u_int)(((uint64_t)kpl->src_y * ig->src_h) / ig->sy);
-		px1 = ig->src_x +
-		    (u_int)(((uint64_t)(kpl->src_x + kpl->w) * ig->src_w) /
-		    ig->sx);
-		py1 = ig->src_y +
-		    (u_int)(((uint64_t)(kpl->src_y + kpl->h) * ig->src_h) /
-		    ig->sy);
+		if (kitty_is_native(ig, entry)) {
+			/*
+			 * The last row or column of cells may be partly
+			 * outside the image. Without a size in cells, the
+			 * terminal shows the remaining pixels unscaled.
+			 */
+			px1 = ig->src_x + ig->src_w;
+			py1 = ig->src_y + ig->src_h;
+			x0 = ig->src_x + (uint64_t)kpl->src_x * entry->xpixel;
+			y0 = ig->src_y + (uint64_t)kpl->src_y * entry->ypixel;
+			if (x0 >= px1 || y0 >= py1)
+				return;
+			px = x0;
+			py = y0;
+			x1 = x0 + (uint64_t)kpl->w * entry->xpixel;
+			y1 = y0 + (uint64_t)kpl->h * entry->ypixel;
+			if (x1 < px1)
+				px1 = x1;
+			if (y1 < py1)
+				py1 = y1;
+			if (px1 != x1 || py1 != y1)
+				*cells = '\0';
+		} else {
+			px = ig->src_x + (u_int)(((uint64_t)kpl->src_x *
+			    ig->src_w) / ig->sx);
+			py = ig->src_y + (u_int)(((uint64_t)kpl->src_y *
+			    ig->src_h) / ig->sy);
+			px1 = ig->src_x + (u_int)(((uint64_t)(kpl->src_x +
+			    kpl->w) * ig->src_w) / ig->sx);
+			py1 = ig->src_y + (u_int)(((uint64_t)(kpl->src_y +
+			    kpl->h) * ig->src_h) / ig->sy);
+		}
 		if (px >= entry->source->src_w || py >= entry->source->src_h)
 			return;
 		if (px1 <= px)
@@ -474,8 +751,8 @@ kitty_send_placement(struct tty *tty, struct kitty_image_cache *entry,
 	if (entry->zindex != 0)
 		xsnprintf(z, sizeof z, ",z=%d", entry->zindex);
 	xsnprintf(s, sizeof s,
-	    "\033_Ga=p,i=%u,p=%u,x=%u,y=%u,w=%u,h=%u,c=%u,r=%u%s,C=1,q=2\033\\",
-	    entry->kitty_id, kpl->id, px, py, w, h, kpl->w, kpl->h, z);
+	    "\033_Ga=p,i=%u,p=%u,x=%u,y=%u,w=%u,h=%u%s%s,C=1,q=2\033\\",
+	    entry->kitty_id, kpl->id, px, py, w, h, cells, z);
 
 	tty_cursor(tty, kpl->x, kpl->y);
 	tty_puts(tty, s);
@@ -658,8 +935,13 @@ kitty_free_output_state(struct tty *tty, int send)
 	struct kitty_output		*ko = tty->image_data;
 	struct kitty_image_cache	*entry, *next;
 	struct kitty_source_cache	*src, *snext;
+	u_int				 i;
 
 	if (ko != NULL) {
+		for (i = 0; i < KITTY_SHM_SLOTS; i++) {
+			if (ko->shm[i].name != NULL)
+				kitty_shm_slot_free(&ko->shm[i], 1);
+		}
 		TAILQ_FOREACH_SAFE(entry, &ko->images, entry, next) {
 			TAILQ_REMOVE(&ko->images, entry, entry);
 			kitty_free_entry(tty, entry, send);
@@ -691,46 +973,91 @@ kitty_discard_output(struct tty *tty)
 	kitty_free_output_state(tty, 1);
 }
 
-/* Remove cached Kitty images no longer held by the server. */
+/* Record a terminal image or placement to delete later. */
 static void
-kitty_free_stale_images(struct tty *tty)
+kitty_defer_delete(struct kitty_deferred **dl, u_int *ndl, u_int image,
+    u_int placement)
 {
-	struct kitty_output		*ko = tty->image_data;
-	struct kitty_image_cache	*entry, *next;
-	struct kitty_source_cache	*src, *snext;
-	int				 in_use;
+	*dl = xreallocarray(*dl, *ndl + 1, sizeof **dl);
+	(*dl)[*ndl].image = image;
+	(*dl)[*ndl].placement = placement;
+	(*ndl)++;
+}
 
-	if (ko != NULL) {
-		TAILQ_FOREACH_SAFE(entry, &ko->images, entry, next) {
-			if (image_find(entry->image_id) == NULL) {
-				TAILQ_REMOVE(&ko->images, entry, entry);
-				kitty_free_entry(tty, entry, 1);
-				ko->changed = 1;
-			}
+/* Record the terminal deletes needed to remove an image's uploads. */
+static void
+kitty_defer_entry(struct kitty_deferred **dl, u_int *ndl,
+    struct kitty_image_cache *entry)
+{
+	struct kitty_placement_cache	*kpl;
+
+	if (entry->kitty_id == 0)
+		return;
+	if (entry->source == NULL) {
+		kitty_defer_delete(dl, ndl, entry->kitty_id, 0);
+		return;
+	}
+	TAILQ_FOREACH(kpl, &entry->placements, entry) {
+		if (kpl->id != 0)
+			kitty_defer_delete(dl, ndl, entry->kitty_id, kpl->id);
+	}
+}
+
+/* Send deferred deletes. */
+static void
+kitty_send_deferred(struct tty *tty, struct kitty_deferred *dl, u_int ndl)
+{
+	char	s[256];
+	u_int	i;
+
+	for (i = 0; i < ndl; i++) {
+		if (dl[i].placement == 0) {
+			kitty_delete(tty, dl[i].image);
+			continue;
 		}
-		TAILQ_FOREACH_SAFE(entry, &ko->virtuals, entry, next) {
-			if (image_find(entry->image_id) == NULL) {
-				TAILQ_REMOVE(&ko->virtuals, entry, entry);
-				kitty_free_entry(tty, entry, 1);
-			}
-		}
-		TAILQ_FOREACH_SAFE(src, &ko->sources, entry, snext) {
-			if (image_find(src->root_id) != NULL)
-				continue;
-			in_use = 0;
-			TAILQ_FOREACH(entry, &ko->images, entry) {
-				if (entry->source == src) {
-					in_use = 1;
-					break;
-				}
-			}
-			if (in_use)
-				continue;
-			TAILQ_REMOVE(&ko->sources, src, entry);
-			if (src->kitty_id != 0)
-				kitty_delete(tty, src->kitty_id);
-			free(src);
-		}
+		xsnprintf(s, sizeof s, "\033_Ga=d,d=i,i=%u,p=%u,q=2\033\\",
+		    dl[i].image, dl[i].placement);
+		tty_puts(tty, s);
+	}
+}
+
+/* Check whether a cached image has placements outside the redrawn area. */
+static int
+kitty_entry_shown(struct kitty_image_cache *entry)
+{
+	struct kitty_placement_cache	*kpl;
+
+	TAILQ_FOREACH(kpl, &entry->placements, entry) {
+		if (!kpl->pending_delete)
+			return (1);
+	}
+	return (0);
+}
+
+/*
+ * Detach stale cached images for deferred deletion once their cells redraw.
+ */
+static void
+kitty_detach_stale(struct tty *tty, struct kitty_output *ko,
+    struct kitty_deferred **dl, u_int *ndl)
+{
+	struct kitty_image_cache	*entry, *next;
+
+	TAILQ_FOREACH_SAFE(entry, &ko->images, entry, next) {
+		if (image_find(entry->image_id) != NULL ||
+		    kitty_entry_shown(entry))
+			continue;
+		TAILQ_REMOVE(&ko->images, entry, entry);
+		kitty_defer_entry(dl, ndl, entry);
+		kitty_free_entry(tty, entry, 0);
+		ko->changed = 1;
+	}
+	TAILQ_FOREACH_SAFE(entry, &ko->virtuals, entry, next) {
+		if (image_find(entry->image_id) != NULL)
+			continue;
+		TAILQ_REMOVE(&ko->virtuals, entry, entry);
+		kitty_defer_entry(dl, ndl, entry);
+		kitty_free_entry(tty, entry, 0);
 	}
 }
 
@@ -803,6 +1130,10 @@ kitty_send_frame(struct tty *tty, struct kitty_image_cache *entry,
 		memcpy(p, p + stride, stride);
 		memcpy(p + (h - 1) * stride, p + (h - 2) * stride, stride);
 	}
+	if (kitty_send_shm(tty, action, 32, w, h, id, extra, p, total)) {
+		free(p);
+		return (1);
+	}
 
 	/*
 	 * Encode and send the pixels in base64 chunks. The terminal must get
@@ -850,7 +1181,10 @@ kitty_entry_overlaps_any(struct kitty_output *ko,
 	return (0);
 }
 
-/* Check whether a cropped placement can reuse one GPU-side source upload. */
+/*
+ * Check whether an image can be placed from one upload of its source pixels
+ * which the terminal crops and scales, rather than scaled pixels.
+ */
 static int
 kitty_can_use_source(struct kitty_output *ko, struct image *im,
     struct kitty_image_cache *entry)
@@ -865,9 +1199,7 @@ kitty_can_use_source(struct kitty_output *ko, struct image *im,
 	if (kitty_entry_overlaps_any(ko, entry))
 		return (0);
 	root = image_get_root(im);
-	if (root == NULL || root == im ||
-	    image_get_frame_count(im) != 1 ||
-	    image_get_frame_count(root) != 1)
+	if (image_get_frame_count(root) != 1)
 		return (0);
 	if (image_get_frame_pixels(root, 0) == NULL)
 		return (0);
@@ -879,9 +1211,16 @@ kitty_can_use_source(struct kitty_output *ko, struct image *im,
 	    sg->src_w == 0 || sg->src_h == 0)
 		return (0);
 
+	limit = options_get_number(global_options, "image-size-limit");
+	if ((uint64_t)sg->src_w * sg->src_h > limit / 4)
+		return (0);
+	if (kitty_is_native(ig, entry))
+		return (1);
+
 	/*
-	 * Require exact cell fill and matching aspect ratio so GPU cropping
-	 * and stretching matches tmux's scaling without Kitty letterboxing.
+	 * Otherwise require exact cell fill and matching aspect ratio so GPU
+	 * cropping and stretching matches tmux's scaling without Kitty
+	 * letterboxing.
 	 */
 	target_w = (double)ig->sx * entry->xpixel;
 	target_h = (double)ig->sy * entry->ypixel;
@@ -891,14 +1230,13 @@ kitty_can_use_source(struct kitty_output *ko, struct image *im,
 	if (fabs((double)ig->src_w / ig->src_h - target_w / target_h) >
 	    (target_w / target_h) * 0.02)
 		return (0);
-
-	limit = options_get_number(global_options, "image-size-limit");
-	if ((uint64_t)sg->src_w * sg->src_h > limit / 4)
-		return (0);
 	return (1);
 }
 
-/* Upload raw RGBA source pixels once, using zlib compression when available. */
+/*
+ * Upload raw RGBA source pixels once, in shared memory if possible or using
+ * zlib compression when available.
+ */
 static int
 kitty_send_source(struct tty *tty, u_int id, const u_char *pixels, u_int w,
     u_int h)
@@ -909,7 +1247,7 @@ kitty_send_source(struct tty *tty, u_int id, const u_char *pixels, u_int w,
 	u_char		*zbuf = NULL;
 	size_t		 offset, size, total, send_total;
 	int		 elen;
-#ifdef HAVE_ZLIB
+#ifdef HAVE_LIBZ
 	uLongf		 zlen;
 #endif
 
@@ -917,8 +1255,10 @@ kitty_send_source(struct tty *tty, u_int id, const u_char *pixels, u_int w,
 		return (0);
 	total = (size_t)w * h * 4;
 	send_total = total;
+	if (kitty_send_shm(tty, 't', 32, w, h, id, "", pixels, total))
+		return (1);
 
-#ifdef HAVE_ZLIB
+#ifdef HAVE_LIBZ
 	zlen = compressBound(total);
 	zbuf = xmalloc(zlen);
 	if (compress2(zbuf, &zlen, pixels, total, Z_BEST_SPEED) == Z_OK &&
@@ -969,7 +1309,8 @@ kitty_get_source(struct tty *tty, struct image *root)
 	u_int				 root_id = image_get_id(root), id;
 
 	TAILQ_FOREACH(src, &ko->sources, entry) {
-		if (src->root_id == root_id)
+		if (src->root_id == root_id &&
+		    src->generation == image_get_frame_generation(root, 0))
 			return (src);
 	}
 
@@ -984,11 +1325,30 @@ kitty_get_source(struct tty *tty, struct image *root)
 
 	src = xcalloc(1, sizeof *src);
 	src->root_id = root_id;
+	src->generation = image_get_frame_generation(root, 0);
 	src->kitty_id = id;
 	src->src_w = sg->src_w;
 	src->src_h = sg->src_h;
 	TAILQ_INSERT_TAIL(&ko->sources, src, entry);
 	return (src);
+}
+
+/*
+ * Check whether an image placed from source pixels has changed or gained
+ * frames since they were uploaded.
+ */
+static int
+kitty_source_changed(struct kitty_image_cache *entry)
+{
+	struct image	*im;
+
+	if (entry->source == NULL)
+		return (0);
+	im = image_find(entry->image_id);
+	if (im == NULL)
+		return (0);
+	return (image_get_frame_count(im) != 1 ||
+	    image_get_frame_generation(im, 0) != entry->source->generation);
 }
 
 /* Upload the current frame as a new terminal image. */
@@ -1073,22 +1433,35 @@ kitty_show_frame(struct tty *tty, struct kitty_image_cache *entry)
 	}
 }
 
-/* Show the current frames of all uploaded images. */
-void
+/*
+ * Show the current frames of all uploaded images. Returns 1 if an image
+ * placed from source pixels must be redrawn to upload it again.
+ */
+int
 kitty_update_frames(struct tty *tty)
 {
 	struct kitty_output		*ko = tty->image_data;
 	struct kitty_image_cache	*entry;
+	int				 redraw = 0;
 
 	if (ko == NULL || (tty->flags & TTY_BLOCK))
-		return;
-	TAILQ_FOREACH(entry, &ko->images, entry)
-		kitty_show_frame(tty, entry);
+		return (0);
+	TAILQ_FOREACH(entry, &ko->images, entry) {
+		if (kitty_source_changed(entry))
+			redraw = 1;
+		else
+			kitty_show_frame(tty, entry);
+	}
 	TAILQ_FOREACH(entry, &ko->virtuals, entry)
 		kitty_show_frame(tty, entry);
+	ko->shm_generation++;
+	return (redraw);
 }
 
-/* Finish drawing, replacing overlapping images if needed. */
+/*
+ * Finish drawing: send new uploads and placements before deleting old ones so
+ * replacements draw above the previous image in the same layer without gaps.
+ */
 void
 kitty_redraw_finish(struct tty *tty)
 {
@@ -1096,73 +1469,81 @@ kitty_redraw_finish(struct tty *tty)
 	struct kitty_image_cache	*entry, *other, *next_entry;
 	struct kitty_placement_cache	*kpl, *next;
 	struct kitty_source_cache	*src, *snext;
-	char				 s[256];
+	struct kitty_deferred		*dl = NULL;
+	u_int				 ndl = 0;
 	int				 changed, in_use;
 
 	if (ko == NULL)
 		return;
-	kitty_free_stale_images(tty);
-
+	kitty_detach_stale(tty, ko, &dl, &ndl);
 	if (!ko->changed)
-		return;
+		goto out;
 	ko->changed = 0;
 
-	/* Delete placements marked during the redraw. */
+	/* Remove placements marked during the redraw. */
 	TAILQ_FOREACH_SAFE(entry, &ko->images, entry, next_entry) {
 		TAILQ_FOREACH_SAFE(kpl, &entry->placements, entry, next) {
-			if (kpl->pending_delete)
-				kitty_delete_placement(tty, entry, kpl);
+			if (!kpl->pending_delete)
+				continue;
+			if (entry->kitty_id != 0 && kpl->id != 0) {
+				kitty_defer_delete(&dl, &ndl, entry->kitty_id,
+				    kpl->id);
+			}
+			TAILQ_REMOVE(&entry->placements, kpl, entry);
+			free(kpl);
 		}
 		if (TAILQ_EMPTY(&entry->placements)) {
 			TAILQ_REMOVE(&ko->images, entry, entry);
-			kitty_free_entry(tty, entry, 1);
+			kitty_defer_entry(&dl, &ndl, entry);
+			kitty_free_entry(tty, entry, 0);
 			continue;
 		}
-		if (entry->kitty_id == 0)
+		if (entry->kitty_id == 0 || kitty_source_changed(entry))
 			entry->upload = 1;
 	}
 
-	/* Include the overlap group if an upload needs to be replaced. */
+	/*
+	 * Upload again any image which would otherwise be drawn below an
+	 * overlapping image before it in the same layer. A new upload is always
+	 * drawn above those before it.
+	 */
 	do {
 		changed = 0;
 		TAILQ_FOREACH(entry, &ko->images, entry) {
 			other = entry;
 			while ((other = TAILQ_NEXT(other, entry)) != NULL) {
-				if (entry->upload && other->upload)
+				if (other->upload)
 					continue;
 				if (entry->zindex != other->zindex)
 					continue;
 				if (!entry->upload &&
-				    !other->upload &&
 				    entry->kitty_id < other->kitty_id)
 					continue;
 				if (!kitty_images_overlap(entry, other))
 					continue;
-				entry->upload = other->upload = 1;
+				other->upload = 1;
 				changed = 1;
 			}
 		}
 	} while (changed);
 
-	/* Delete affected uploads and reset their placement IDs. */
-	TAILQ_FOREACH(entry, &ko->images, entry) {
-		if (!entry->upload || entry->kitty_id == 0)
+	/*
+	 * Forget affected uploads, deleting them later. Images the server no
+	 * longer holds cannot be uploaded again, so they go.
+	 */
+	TAILQ_FOREACH_SAFE(entry, &ko->images, entry, next_entry) {
+		if (!entry->upload)
 			continue;
-		if (entry->source != NULL) {
-			TAILQ_FOREACH(kpl, &entry->placements, entry) {
-				if (kpl->id != 0) {
-					xsnprintf(s, sizeof s,
-					    "\033_Ga=d,d=i,i=%u,p=%u,q=2\033\\",
-					    entry->kitty_id, kpl->id);
-					tty_puts(tty, s);
-					kpl->id = 0;
-				}
-			}
-			entry->source = NULL;
-			entry->kitty_id = 0;
+		if (image_find(entry->image_id) == NULL) {
+			TAILQ_REMOVE(&ko->images, entry, entry);
+			kitty_defer_entry(&dl, &ndl, entry);
+			kitty_free_entry(tty, entry, 0);
 			continue;
 		}
-		kitty_delete(tty, entry->kitty_id);
+		if (entry->kitty_id == 0)
+			continue;
+		kitty_defer_entry(&dl, &ndl, entry);
+		entry->source = NULL;
 		entry->kitty_id = 0;
 		TAILQ_FOREACH(kpl, &entry->placements, entry)
 			kpl->id = 0;
@@ -1192,9 +1573,14 @@ kitty_redraw_finish(struct tty *tty)
 			continue;
 		TAILQ_REMOVE(&ko->sources, src, entry);
 		if (src->kitty_id != 0)
-			kitty_delete(tty, src->kitty_id);
+			kitty_defer_delete(&dl, &ndl, src->kitty_id, 0);
 		free(src);
 	}
+
+out:
+	kitty_send_deferred(tty, dl, ndl);
+	free(dl);
+	ko->shm_generation++;
 }
 
 /* Draw an image rectangle using the Kitty graphics protocol. */
@@ -1543,11 +1929,14 @@ kitty_parse_control(struct kitty_command *cmd, const u_char *data, size_t size,
 	return (0);
 }
 
-/* Free collected image data. */
+/* Free collected or mapped image data. */
 static void
 kitty_data_free(struct kitty_data *kd)
 {
-	free(kd->data);
+	if (kd->map != NULL)
+		munmap(kd->map, kd->map_size);
+	else
+		free(kd->data);
 	memset(kd, 0, sizeof *kd);
 }
 
@@ -2715,34 +3104,73 @@ kitty_path_is_sensitive(const char *path)
 }
 
 /*
- * Read part of an open file or shared memory object. A raw size is used if
- * no size is given.
+ * Find the size of the part of an open file or shared memory object to read.
+ * A raw size is used if no size is given.
  */
 static int
-kitty_read_fd(struct kitty_command *cmd, int fd, size_t raw_size,
-    struct kitty_data *kd)
+kitty_fd_size(struct kitty_command *cmd, int fd, size_t raw_size,
+    size_t *size)
 {
-	struct stat	 sb;
-	u_char		*buf;
-	size_t		 size, done = 0, limit;
-	ssize_t		 n;
+	struct stat	sb;
+	size_t		limit;
 
 	if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0)
 		return (-1);
 	if (cmd->data_offset > sb.st_size)
 		return (-1);
-	size = sb.st_size - cmd->data_offset;
+	*size = sb.st_size - cmd->data_offset;
 	if (cmd->data_size != 0) {
-		if (cmd->data_size > size)
+		if (cmd->data_size > *size)
 			return (-1);
-		size = cmd->data_size;
+		*size = cmd->data_size;
 	} else if (raw_size != 0) {
-		if (raw_size > size)
+		if (raw_size > *size)
 			return (-1);
-		size = raw_size;
+		*size = raw_size;
 	}
 	limit = options_get_number(global_options, "image-size-limit");
-	if (size == 0 || size > limit)
+	if (*size == 0 || *size > limit)
+		return (-1);
+	return (0);
+}
+
+/* Map part of an open file or shared memory object without copying it. */
+static int
+kitty_map_fd(struct kitty_command *cmd, int fd, size_t raw_size,
+    struct kitty_data *kd)
+{
+	void	*map;
+	size_t	 size, delta;
+	long	 page;
+
+	if (kitty_fd_size(cmd, fd, raw_size, &size) != 0)
+		return (-1);
+	page = sysconf(_SC_PAGESIZE);
+	if (page <= 0)
+		return (-1);
+	delta = cmd->data_offset % page;
+	map = mmap(NULL, delta + size, PROT_READ, MAP_PRIVATE, fd,
+	    cmd->data_offset - delta);
+	if (map == MAP_FAILED)
+		return (-1);
+	kd->map = map;
+	kd->map_size = delta + size;
+	kd->data = (u_char *)map + delta;
+	kd->size = size;
+	kd->allocated = 0;
+	return (0);
+}
+
+/* Read part of an open file or shared memory object. */
+static int
+kitty_read_fd(struct kitty_command *cmd, int fd, size_t raw_size,
+    struct kitty_data *kd)
+{
+	u_char	*buf;
+	size_t	 size, done = 0;
+	ssize_t	 n;
+
+	if (kitty_fd_size(cmd, fd, raw_size, &size) != 0)
 		return (-1);
 
 	buf = xmalloc(size);
@@ -2861,7 +3289,8 @@ kitty_read_shm(struct kitty_command *cmd, struct kitty_data *name,
 	if (fd == -1)
 		goto out;
 	shm_unlink(path);
-	if (kitty_read_fd(cmd, fd, raw_size, kd) == 0)
+	if (kitty_map_fd(cmd, fd, raw_size, kd) == 0 ||
+	    kitty_read_fd(cmd, fd, raw_size, kd) == 0)
 		m = NULL;
 	close(fd);
 
@@ -2919,7 +3348,7 @@ kitty_inflate(struct kitty_data *kd)
 		z.avail_out = allocated - z.total_out;
 	}
 
-	free(kd->data);
+	kitty_data_free(kd);
 	kd->data = out;
 	kd->size = z.total_out;
 	kd->allocated = allocated;
@@ -3332,9 +3761,12 @@ kitty_display(struct kitty_state *ks, struct window_pane *wp,
 	if (cmd->parent_image != 0)
 		return (kitty_display_relative(ks, wp, ctx, cmd, map, im));
 	kpl = kitty_placement_map_set(ctx, map, cmd->placement_id, im, 0);
+	if (map == NULL && cmd->placement_id == 0)
+		image_set_anonymous(im, 1);
 	image_write(ctx, im, bg, cmd->cursor_no_move);
 	if (kpl != NULL)
 		kitty_update_children(ks, ctx->s->grid, kpl);
+	image_grid_remove_hidden(ctx->s->grid, im);
 	return ("OK");
 }
 
@@ -3415,6 +3847,7 @@ kitty_handle_transmit(struct kitty_state *ks, struct kitty_command *cmd,
 		return ("ENOMEM: out of memory");
 	}
 	image_set_transient(src, cmd->hints & KITTY_HINT_TRANSIENT);
+	image_set_opaque(src, cmd->format == KITTY_FORMAT_RGB);
 
 	/* The image is kept even if a virtual placement has a parent. */
 	m = "OK";

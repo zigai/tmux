@@ -263,6 +263,22 @@ with image_test(sys.argv[1]) as test:
     assert len(set(seen)) == 3 and len(seen) >= 6, seen
 
 with image_test(sys.argv[1]) as test:
+    # An image at its own pixel size is placed from its source pixels, which
+    # are sent again when a frame is changed or added.
+    client = test.attach(kitty_graphics=True)
+    terminal = KittyTerminal()
+    native = 'f=32,s=12,v=20'
+    emit(test, b'\033[H' + kitty('a=T,i=1,C=1,' + native, pixel(red) * 240),
+        terminal)
+    assert kitty_colour(terminal) == red
+    emit(test, kitty('a=f,i=1,r=1,X=1,' + native, pixel(green) * 240),
+        terminal)
+    assert kitty_colour(terminal) == green
+    emit(test, kitty('a=f,i=1,' + native, pixel(blue) * 240) +
+        kitty('a=a,i=1,c=2'), terminal)
+    assert kitty_colour(terminal) == blue
+
+with image_test(sys.argv[1]) as test:
     # SIXEL clients are sent the changed image for each frame.
     client = test.attach()
     terminal = Terminal()

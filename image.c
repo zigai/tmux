@@ -69,6 +69,8 @@ struct image {
 	u_int			 order_id;
 	int32_t			 zindex;
 	int			 transient;
+	int			 opaque;
+	int			 anonymous;
 
 	/*
 	 * RGBA pixels use four bytes each. Stride is the number of bytes
@@ -185,6 +187,34 @@ void
 image_set_transient(struct image *im, int transient)
 {
 	im->transient = transient;
+}
+
+/* Mark an image's pixels as all fully opaque until they change. */
+void
+image_set_opaque(struct image *im, int opaque)
+{
+	image_get_root(im)->opaque = opaque;
+}
+
+/* Check whether all of an image's pixels are fully opaque. */
+int
+image_is_opaque(struct image *im)
+{
+	return (image_get_root(im)->opaque);
+}
+
+/* Mark a placement which cannot be selected by an ID, only by position. */
+void
+image_set_anonymous(struct image *im, int anonymous)
+{
+	im->anonymous = anonymous;
+}
+
+/* Check whether a placement can only be selected by position. */
+int
+image_is_anonymous(struct image *im)
+{
+	return (im->anonymous);
 }
 
 /* Get the type of an image. */
@@ -767,6 +797,7 @@ image_add_frame(struct image *im, u_char *pixels, u_int gap)
 	f->gap = gap;
 	f->id = f->generation = ++image_next_frame;
 	image_size += im->size;
+	im->opaque = 0;
 
 	image_animation_update(im, 1);
 	return (0);
@@ -805,6 +836,7 @@ image_frame_changed(struct image *im, u_int n)
 	if (n >= im->nframes)
 		return;
 	im->frames[n].generation = ++image_next_frame;
+	im->opaque = 0;
 	if (n == im->frame) {
 		im->shown = 0;
 		im->redraw = 1;

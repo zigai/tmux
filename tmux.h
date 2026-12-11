@@ -2077,6 +2077,7 @@ struct tty_term {
 #define TERM_KITTYKEYS 0x400
 #define TERM_KITTYCLIPBOARD 0x800
 #define TERM_PROGRAMSTATUS 0x1000
+#define TERM_KITTYSHM 0x2000
 	int		 flags;
 
 	LIST_ENTRY(tty_term) entry;
@@ -2180,9 +2181,10 @@ struct tty {
 #define TTY_HAVEDND 0x2000000
 #define TTY_KKBQUERIED 0x4000000
 #define TTY_HAVEPROGRAMSTATUS 0x8000000
+#define TTY_HAVEKITTYSHM 0x10000000
 #define TTY_ALL_REQUEST_FLAGS \
 	(TTY_HAVEDA|TTY_HAVEDA2|TTY_HAVEXDA|TTY_HAVESYNC|TTY_HAVEKITTYGRAPHICS| \
-	    TTY_HAVEKKB|TTY_HAVEDND|TTY_HAVEPROGRAMSTATUS)
+	    TTY_HAVEKITTYSHM|TTY_HAVEKKB|TTY_HAVEDND|TTY_HAVEPROGRAMSTATUS)
 	int		 flags;
 	u_int		 kitty_keys;
 
@@ -2220,6 +2222,7 @@ struct tty {
 #ifdef ENABLE_IMAGES
 	struct image_backend	*image_backend;
 	void			*image_data;
+	char			*kitty_shm_probe;
 #endif
 };
 

@@ -135,8 +135,9 @@ struct image_backend {
 	void		(*scroll)(struct tty *, u_int, u_int, u_int, u_int, int);
 	void		(*free)(struct tty *, int);
 	void		(*remove_image)(struct image *);
-	void			 (*update_frames)(struct tty *);
+	int			 (*update_frames)(struct tty *);
 	void			 (*discarded)(struct tty *);
+	int			 (*busy)(struct tty *);
 };
 
 /* Backend definitions. */
@@ -146,6 +147,7 @@ static struct image_backend image_backend_fallback = {
 	fallback_select,
 	fallback_map_cell,
 	fallback_map_placeholder,
+	NULL,
 	NULL,
 	NULL,
 	NULL,
@@ -170,6 +172,7 @@ static struct image_backend image_backend_sixel = {
 	sixel_free_pending,
 	NULL,
 	NULL,
+	NULL,
 	NULL
 };
 static struct image_backend image_backend_kitty = {
@@ -186,7 +189,8 @@ static struct image_backend image_backend_kitty = {
 	kitty_free_output_state,
 	kitty_remove_image,
 	kitty_update_frames,
-	kitty_discard_output
+	kitty_discard_output,
+	kitty_busy
 };
 
 /* Backends in order of preference. */
@@ -470,6 +474,15 @@ image_tty_free(struct tty *tty, int send)
 	}
 }
 
+/* Check whether drawing should wait for the terminal to read images. */
+int
+image_tty_busy(struct tty *tty)
+{
+	if (tty->image_backend != NULL && tty->image_backend->busy != NULL)
+		return (tty->image_backend->busy(tty));
+	return (0);
+}
+
 /* Forget image output after the terminal's output was discarded. */
 void
 image_tty_discarded(struct tty *tty)
@@ -589,10 +602,9 @@ image_show_frame(struct image *im, int redraw)
 		flags |= IMAGE_SHOWN;
 
 		image_tty_update(tty);
-		if (tty->image_backend->update_frames != NULL) {
-			tty->image_backend->update_frames(tty);
+		if (tty->image_backend->update_frames != NULL &&
+		    !tty->image_backend->update_frames(tty))
 			continue;
-		}
 		flags |= IMAGE_SHOWN_REDRAW;
 		if (redraw) {
 			TAILQ_FOREACH(wp, &w->panes, entry) {
@@ -944,6 +956,87 @@ image_grid_remove_all(struct image *im)
 		if (image_backends[i]->remove_image != NULL)
 			image_backends[i]->remove_image(im);
 	}
+}
+
+/* Check whether two placements have spans on the same cells. */
+static int
+image_same_spans(struct image_placement *a, struct image_placement *b)
+{
+	struct image_span	*as, *bs;
+
+	if (a->x != b->x || a->recover_from != b->recover_from)
+		return (0);
+	bs = TAILQ_FIRST(&b->spans);
+	TAILQ_FOREACH(as, &a->spans, placement_entry) {
+		if (bs == NULL ||
+		    as->line != bs->line ||
+		    as->x != bs->x ||
+		    as->sx != bs->sx ||
+		    as->source_x != bs->source_x ||
+		    as->source_y != bs->source_y)
+			return (0);
+		bs = TAILQ_NEXT(bs, placement_entry);
+	}
+	return (bs == NULL);
+}
+
+/* Check whether a new opaque anonymous placement permanently hides an old one. */
+static int
+image_placement_hides(struct image_placement *new, struct image_placement *old)
+{
+	struct image		*nim = new->image, *oim = old->image;
+	struct image_geom	*ng = image_get_geometry(nim);
+	struct image_geom	*og = image_get_geometry(oim);
+
+	if (image_get_type(oim) != IMAGE_TYPE_KITTY ||
+	    !image_is_anonymous(oim) ||
+	    image_get_frame_count(oim) != 1 ||
+	    image_get_zindex(oim) != image_get_zindex(nim))
+		return (0);
+	if (og->canvas_xoff != 0 || og->canvas_yoff != 0 ||
+	    og->sx != ng->sx || og->sy != ng->sy ||
+	    og->canvas_width != ng->canvas_width ||
+	    og->canvas_height != ng->canvas_height ||
+	    og->scaled_width > ng->scaled_width ||
+	    og->scaled_height > ng->scaled_height)
+		return (0);
+	return (image_same_spans(new, old));
+}
+
+/*
+ * Remove placements on a grid hidden for good by the newest placement of an
+ * anonymous, opaque Kitty image, so repeated frames do not accumulate.
+ */
+u_int
+image_grid_remove_hidden(struct grid *gd, struct image *im)
+{
+	struct image_geom	*ig = image_get_geometry(im);
+	struct image_placement	*plmt, *old, *next;
+	u_int			 removed = 0;
+
+	if (gd->images == NULL ||
+	    image_get_type(im) != IMAGE_TYPE_KITTY ||
+	    !image_is_anonymous(im) ||
+	    !image_is_opaque(im) ||
+	    image_get_frame_count(im) != 1 ||
+	    ig->canvas_xoff != 0 ||
+	    ig->canvas_yoff != 0)
+		return (0);
+	TAILQ_FOREACH_REVERSE(plmt, &gd->images->placements, image_placements,
+	    entry) {
+		if (plmt->image == im)
+			break;
+	}
+	if (plmt == NULL)
+		return (0);
+
+	TAILQ_FOREACH_SAFE(old, &gd->images->placements, entry, next) {
+		if (old == plmt || !image_placement_hides(plmt, old))
+			continue;
+		image_remove_placement(old);
+		removed++;
+	}
+	return (removed);
 }
 
 /* Free all spans on a grid line. */

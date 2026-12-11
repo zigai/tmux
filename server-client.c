@@ -2848,7 +2848,7 @@ server_client_check_redraw(struct client *c)
 	struct tty		*tty = &c->tty;
 	struct window		*w = s->curw->window;
 	struct window_pane	*wp;
-	int			 needed, tflags, mode = tty->mode;
+	int			 needed, tflags, mode = tty->mode, busy;
 	int			 damaged = !TAILQ_EMPTY(&w->damage);
 	struct timeval		 tv = { .tv_usec = 1000 };
 	static struct event	 ev;
@@ -2880,10 +2880,20 @@ server_client_check_redraw(struct client *c)
 	if ((tty->flags & TTY_SYNCING) && n > tty->sync_offset)
 		n = tty->sync_offset;
 
-	/* Defer until output drains, preserving damage in client flags. */
-	if (n != 0 || (tty->flags & TTY_BLOCK)) {
+	/*
+	 * Defer until output drains and the terminal has read the images it was
+	 * sent, preserving damage in client flags.
+	 */
+	busy = 0;
+#ifdef ENABLE_IMAGES
+	if (n == 0 && (~tty->flags & TTY_BLOCK))
+		busy = image_tty_busy(tty);
+#endif
+	if (n != 0 || (tty->flags & TTY_BLOCK) || busy) {
 		if (n != 0)
 			log_debug("%s: redraw deferred (%zu left)", c->name, n);
+		else if (busy)
+			log_debug("%s: redraw deferred (images)", c->name);
 		else
 			log_debug("%s: redraw deferred (blocked)", c->name);
 		if (!evtimer_initialized(&ev))

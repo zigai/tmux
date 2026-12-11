@@ -1665,7 +1665,10 @@ tty_keys_device_attributes(struct tty *tty, const char *buf, size_t len,
 	tty_query_kitty_keys(tty);
 
 	/* Any drag and drop or graphics query reply came before this one. */
-	tty->flags |= (TTY_HAVEDND|TTY_HAVEKITTYGRAPHICS);
+	tty->flags |= (TTY_HAVEDND|TTY_HAVEKITTYGRAPHICS|TTY_HAVEKITTYSHM);
+#ifdef ENABLE_IMAGES
+	kitty_shm_probe_free(tty);
+#endif
 
 	return (0);
 }
@@ -1774,8 +1777,9 @@ tty_keys_program_status(struct tty *tty, const char *buf, size_t len,
 
 #ifdef ENABLE_IMAGES
 /*
- * Handle a Kitty graphics response. Responses other than to the query are
- * ignored. Returns 0 for success, -1 for failure, 1 for partial.
+ * Handle a Kitty graphics response to the graphics or shared memory queries or
+ * to a shared memory upload. Returns 0 for success, -1 for failure, 1 for
+ * partial.
  */
 static int
 tty_keys_kitty_graphics(struct tty *tty, const char *buf, size_t len,
@@ -1784,7 +1788,9 @@ tty_keys_kitty_graphics(struct tty *tty, const char *buf, size_t len,
 	struct client		*c = tty->client;
 	static const char	 prefix[] = "\033_G";
 	static const char	 query[] = "i=31;";
+	static const char	 shm_query[] = "i=32;";
 	size_t			 i, end, qlen = (sizeof query) - 1;
+	int			 ok;
 
 	*size = 0;
 	for (i = 0; i < (sizeof prefix) - 1; i++) {
@@ -1809,15 +1815,24 @@ tty_keys_kitty_graphics(struct tty *tty, const char *buf, size_t len,
 
 	log_debug("%s: received Kitty graphics response %.*s", c->name,
 	    (int)*size, buf);
-	if (end - i < qlen || memcmp(buf + i, query, qlen) != 0)
+	if (end - i < qlen)
 		return (0);
-	if (~tty->flags & TTY_HAVEKITTYGRAPHICS &&
-	    end - i == qlen + 2 &&
-	    memcmp(buf + i + qlen, "OK", 2) == 0) {
-		tty_parse_client_features(c, "kittygraphics", ",");
-		tty_update_features(tty);
-	}
-	tty->flags |= TTY_HAVEKITTYGRAPHICS;
+	ok = (end - i == qlen + 2 && memcmp(buf + i + qlen, "OK", 2) == 0);
+	if (memcmp(buf + i, query, qlen) == 0) {
+		if (ok && (~tty->flags & TTY_HAVEKITTYGRAPHICS)) {
+			tty_parse_client_features(c, "kittygraphics", ",");
+			tty_update_features(tty);
+		}
+		tty->flags |= TTY_HAVEKITTYGRAPHICS;
+	} else if (memcmp(buf + i, shm_query, qlen) == 0) {
+		if (ok && (~tty->flags & TTY_HAVEKITTYSHM)) {
+			tty_parse_client_features(c, "kittyshm", ",");
+			tty_update_features(tty);
+		}
+		tty->flags |= TTY_HAVEKITTYSHM;
+		kitty_shm_probe_free(tty);
+	} else
+		kitty_shm_reply(tty, buf + i, end - i);
 
 	return (0);
 }

@@ -15,6 +15,7 @@ from image_kitty import KittyTerminal
 
 red, green, blue = (255, 0, 0), (0, 255, 0), (0, 0, 255)
 white, yellow, grey = (255, 255, 255), (255, 255, 0), (128, 128, 128)
+cyan = (0, 255, 255)
 
 
 def upload(id, colour):
@@ -56,24 +57,32 @@ with image_test(sys.argv[1]) as test:
     terminal.check(expected)
     assert terminal.uploads == 4
 
-    # A overlaps B, B overlaps C, but A does not overlap C.
-    # Replacing C must reach A through B, and restore their unaffected rows.
+    # A overlaps B, B overlaps C, but A does not overlap C. Replacing C,
+    # which is drawn last, does not need the others uploaded again.
     test.emit(upload(3, yellow) + put(3, x=4, r=1))
     terminal.feed(client.data)
     expected = rectangle(red) | rectangle(green, x=16) | \
         rectangle(yellow, x=32, h=16) | rectangle(white, x=80, w=16)
     terminal.check(expected)
-    assert terminal.uploads == 7, terminal.uploads
+    assert terminal.uploads == 5, terminal.uploads
+
+    # Replacing A must reach C through B, and restore their unaffected rows.
+    test.emit(upload(1, cyan) + put(1))
+    terminal.feed(client.data)
+    expected = rectangle(cyan) | rectangle(green, x=16) | \
+        rectangle(yellow, x=32, h=16) | rectangle(white, x=80, w=16)
+    terminal.check(expected)
+    assert terminal.uploads == 8, terminal.uploads
     assert image_id(terminal, white) == untouched
-    group_ids = {image_id(terminal, colour) for colour in (red, green, yellow)}
+    group_ids = {image_id(terminal, colour) for colour in (cyan, green, yellow)}
 
     # Replacing a disjoint image leaves the overlapping group cached.
     test.emit(upload(4, grey) + put(4, x=10, c=2))
     terminal.feed(client.data)
-    expected = rectangle(red) | rectangle(green, x=16) | \
+    expected = rectangle(cyan) | rectangle(green, x=16) | \
         rectangle(yellow, x=32, h=16) | rectangle(grey, x=80, w=16)
     terminal.check(expected)
-    assert terminal.uploads == 8
+    assert terminal.uploads == 9
     assert group_ids <= terminal.images.keys()
 
     # A partial text redraw reuses every upload and retains the other rows.
@@ -83,15 +92,15 @@ with image_test(sys.argv[1]) as test:
     test.redraw()
     terminal.feed(client.data)
     terminal.check(expected)
-    assert terminal.uploads == 8
+    assert terminal.uploads == 9
 
     # Removing the middle image does not require replacing its neighbours.
     test.emit(kitty('a=d,d=I,i=2'))
     terminal.feed(client.data)
-    expected = rectangle(red) | rectangle(yellow, x=32, h=16) | \
+    expected = rectangle(cyan) | rectangle(yellow, x=32, h=16) | \
         rectangle(grey, x=80, w=16)
     terminal.check(expected)
-    assert terminal.uploads == 8
+    assert terminal.uploads == 9
 
 # Previously disjoint cached IDs may be in a different order. Scrolling one
 # image over the other must repair the order without needing new source pixels.
@@ -114,12 +123,12 @@ with image_test(sys.argv[1]) as test:
     expected = rectangle(yellow, w=16, h=48) | \
         rectangle(blue, y=32, w=16, h=48)
     terminal.check(expected)
-    assert terminal.uploads == 5
+    assert terminal.uploads == 4
     assert image_id(terminal, yellow) < image_id(terminal, blue)
     test.redraw()
     terminal.feed(client.data)
     terminal.check(expected)
-    assert terminal.uploads == 5
+    assert terminal.uploads == 4
 
 # Different placements of one source retain their own stacking and cache entry.
 with image_test(sys.argv[1]) as test:
@@ -139,15 +148,95 @@ with image_test(sys.argv[1]) as test:
     test.emit(kitty('a=p,i=1,p=99,x=1,w=1,c=2,r=2,C=1'))
     terminal.feed(client.data)
     terminal.check(rectangle(blue, w=16))
-    assert terminal.uploads == 4
+    assert terminal.uploads == 3
     assert image_id(terminal, red) < image_id(terminal, blue)
     test.emit(kitty('a=d,d=i,i=1,p=99'))
     terminal.feed(client.data)
     terminal.check(rectangle(red, w=16))
-    assert terminal.uploads == 4
+    assert terminal.uploads == 3
     test.resize(client, 10, 16)
     terminal.sx = 10
     terminal.feed(client.data)
     terminal.check(rectangle(red, w=16))
+
+
+def frame(colour, controls=',c=3,r=2', pixels=1, alpha=None, x=0):
+    """Send an anonymous frame on the top row without moving the cursor."""
+    if alpha is None:
+        control, data = 'f=24', bytes(colour)
+    else:
+        control, data = 'f=32', bytes((*colour, alpha))
+    if pixels == 1:
+        control += ',s=1,v=1'
+    else:
+        control += ',s=%d,v=%d' % pixels
+        data *= pixels[0] * pixels[1]
+    return b'\033[1;%dH' % (x + 1) + \
+        kitty('a=T,%s%s,C=1' % (control, controls), data)
+
+
+# Opaque anonymous frames in the same cells replace the frames they hide, so
+# video neither piles up images nor reaches the image limits. Each new frame
+# is placed before the frame it replaces is deleted.
+with image_test(sys.argv[1]) as test:
+    # Every frame is a source image and a placement image.
+    test.run('set-option', '-s', 'image-total-count-limit', '4')
+    client = test.attach(kitty_graphics=True)
+    terminal = KittyTerminal()
+    for colour in (red, green, blue, white, yellow, cyan) * 2:
+        start = len(terminal.commands)
+        test.emit(frame(colour))
+        terminal.feed(client.data)
+        terminal.check(rectangle(colour))
+        actions = [fields.get(b'a') for fields in terminal.commands[start:]]
+        assert b'd' not in actions[:actions.index(b'p')], actions
+        assert len(terminal.images) == 1, sorted(terminal.images)
+    # A smaller frame is hidden by a larger one at the same origin.
+    test.emit(frame(red, '', pixels=(20, 30)) + frame(green))
+    terminal.feed(client.data)
+    terminal.check(rectangle(green))
+    assert len(terminal.images) == 1, sorted(terminal.images)
+
+# Frames which do not hide an older frame for good leave it in place.
+with image_test(sys.argv[1]) as test:
+    client = test.attach(kitty_graphics=True)
+    terminal = KittyTerminal()
+    # Translucent pixels.
+    test.emit(frame(red) + frame(blue, alpha=128))
+    terminal.feed(client.data)
+    terminal.check(rectangle((127, 0, 128)))
+    # A narrower or shorter frame.
+    for w, h in ((20, 32), (24, 30)):
+        test.emit(kitty('a=d,d=A') + frame(red) +
+            frame(green, '', pixels=(w, h)))
+        terminal.feed(client.data)
+        terminal.check(rectangle(red) | rectangle(green, w=w, h=h))
+    # Other cells.
+    test.emit(kitty('a=d,d=A') + frame(red) + frame(green, x=2))
+    terminal.feed(client.data)
+    terminal.check(rectangle(red, w=16) | rectangle(green, x=16))
+    # Fewer cells.
+    test.emit(kitty('a=d,d=A') + frame(red) + frame(green, ',c=2,r=2'))
+    terminal.feed(client.data)
+    terminal.check(rectangle(red) | rectangle(green, w=16))
+    # A higher layer, deleted separately.
+    test.emit(kitty('a=d,d=A') + frame(red) + frame(green, ',c=3,r=2,z=1'))
+    terminal.feed(client.data)
+    terminal.check(rectangle(green))
+    test.emit(kitty('a=d,d=z,z=1'))
+    terminal.feed(client.data)
+    terminal.check(rectangle(red))
+    # A new frame with an ID, deleted by its ID.
+    test.emit(kitty('a=d,d=A') + frame(red) + frame(green, ',c=3,r=2,i=10'))
+    terminal.feed(client.data)
+    terminal.check(rectangle(green))
+    test.emit(kitty('a=d,d=I,i=10'))
+    terminal.feed(client.data)
+    terminal.check(rectangle(red))
+    # An old frame with an ID, still a parent for relative placements.
+    test.emit(kitty('a=d,d=A') + frame(red, ',c=3,r=2,i=10') + frame(green) +
+        kitty('a=T,i=11,f=24,s=1,v=1,c=1,r=1,P=10,H=4,V=0', bytes(blue)))
+    terminal.feed(client.data)
+    terminal.check(rectangle(green) | rectangle(blue, x=32, w=8, h=16))
 
 PY

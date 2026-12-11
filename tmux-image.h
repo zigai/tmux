@@ -144,6 +144,10 @@ void		 image_set_order_id(struct image *, u_int);
 int32_t			 image_get_zindex(struct image *);
 void			 image_set_zindex(struct image *, int32_t);
 void			 image_set_transient(struct image *, int);
+void			 image_set_opaque(struct image *, int);
+int			 image_is_opaque(struct image *);
+void			 image_set_anonymous(struct image *, int);
+int			 image_is_anonymous(struct image *);
 enum image_type	 image_get_type(struct image *);
 void		 image_ref(struct image *);
 void		 image_free(struct image *);
@@ -190,6 +194,8 @@ void		 image_grid_overwrite(struct grid *, u_int, u_int, u_int,
 void		 image_grid_free_line(struct grid *, struct grid_line *);
 void		 image_grid_free(struct grid *);
 void		 image_grid_remove_all(struct image *);
+u_int			 image_grid_remove_hidden(struct grid *,
+    struct image *);
 void		 image_grid_move_cells(struct grid *, u_int, u_int, u_int,
 		     u_int);
 struct image_saved *image_grid_save_lines(struct grid *, u_int, u_int, u_int,
@@ -238,6 +244,7 @@ int		 image_backend_get_flags(struct tty *);
 void		 image_tty_size_changed(struct tty *);
 void		 image_tty_free(struct tty *, int);
 void			 image_tty_discarded(struct tty *);
+int			 image_tty_busy(struct tty *);
 int			 image_show_frame(struct image *, int);
 
 /* image-fallback.c */
@@ -268,9 +275,13 @@ void		 kitty_draw_rect(struct tty *, struct image_rect *);
 void		 kitty_redraw_start(struct tty *, u_int, u_int, u_int, u_int);
 void		 kitty_redraw_finish(struct tty *);
 void		 kitty_scroll(struct tty *, u_int, u_int, u_int, u_int, int);
-void			 kitty_update_frames(struct tty *);
+int			 kitty_update_frames(struct tty *);
 void		 kitty_free_output_state(struct tty *, int);
 void			 kitty_discard_output(struct tty *);
+void			 kitty_shm_probe_send(struct tty *);
+void			 kitty_shm_reply(struct tty *, const char *, size_t);
+int			 kitty_busy(struct tty *);
+void			 kitty_shm_probe_free(struct tty *);
 void		 kitty_parse_input(struct input_ctx *, struct window_pane *,
 		     struct screen_write_ctx *, u_int, void **, const u_char *,
 		     size_t);

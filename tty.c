@@ -341,6 +341,9 @@ tty_start_timer_callback(__unused int fd, __unused short events, void *data)
 	if ((tty->flags & (TTY_HAVEDA|TTY_HAVEDA2|TTY_HAVEXDA)) == 0)
 		tty_update_features(tty);
 	tty->flags |= TTY_ALL_REQUEST_FLAGS;
+#ifdef ENABLE_IMAGES
+	kitty_shm_probe_free(tty);
+#endif
 
 	if (tty->flags & TTY_WINSZQUERY)
 		log_debug("%s: size query timed out", c->name);
@@ -466,6 +469,15 @@ tty_send_requests(struct tty *tty)
 		tty->flags |= TTY_HAVEKITTYGRAPHICS;
 #else
 	tty->flags |= TTY_HAVEKITTYGRAPHICS;
+#endif
+#ifdef ENABLE_IMAGES
+	if (tty_term_flag(term, TTYC_XT) && (~flags & TTY_HAVEKITTYSHM))
+		kitty_shm_probe_send(tty);
+	else
+		tty->flags |= TTY_HAVEKITTYSHM;
+#endif
+#ifndef ENABLE_IMAGES
+	tty->flags |= TTY_HAVEKITTYSHM;
 #endif
 	if (~flags & TTY_HAVEDA)
 		tty_puts(tty, "\033[c");
@@ -640,6 +652,9 @@ tty_close(struct tty *tty)
 		evtimer_del(&tty->key_timer);
 	tty_stop_tty(tty);
 
+#ifdef ENABLE_IMAGES
+	kitty_shm_probe_free(tty);
+#endif
 	if (tty->flags & TTY_OPENED) {
 #ifdef ENABLE_IMAGES
 		image_tty_free(tty, 0);

@@ -427,6 +427,13 @@ static const struct tty_feature tty_feature_kittygraphics = {
 	TERM_KITTYGRAPHICS
 };
 
+/* Terminal can read Kitty graphics from local shared memory. */
+static const struct tty_feature tty_feature_kittyshm = {
+	"kittyshm",
+	NULL,
+	TERM_KITTYSHM
+};
+
 /* Terminal supports the Kitty clipboard protocol (OSC 5522). */
 static const struct tty_feature tty_feature_kittyclipboard = {
 	"kittyclipboard",
@@ -510,6 +517,7 @@ static const struct tty_feature *const tty_features[] = {
 	&tty_feature_kittycolours,
 	&tty_feature_kittygraphics,
 	&tty_feature_kittykeys,
+	&tty_feature_kittyshm,
 	&tty_feature_margins,
 	&tty_feature_mouse,
 	&tty_feature_osc7,

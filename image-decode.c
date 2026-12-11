@@ -163,9 +163,10 @@ u_char *
 image_raw_decode(const u_char *data, size_t size, size_t limit, u_int format,
     u_int width, u_int height, int z)
 {
-	u_char	*r = NULL, *o;
-	size_t	 expected, i, j;
-	u_int	 bytes;
+	const u_char	*end;
+	u_char		*r = NULL, *o, *p;
+	size_t		 expected;
+	u_int		 bytes;
 
 	if (format != 24 && format != 32)
 		return (NULL);
@@ -196,12 +197,12 @@ image_raw_decode(const u_char *data, size_t size, size_t limit, u_int format,
 		return (o);
 	}
 
-	o = xmalloc((size_t)width * height * 4);
-	for (i = j = 0; i < expected; i += 3, j += 4) {
-		o[j + 0] = data[i + 0];
-		o[j + 1] = data[i + 1];
-		o[j + 2] = data[i + 2];
-		o[j + 3] = 255;
+	o = p = xmalloc((size_t)width * height * 4);
+	for (end = data + expected; data != end; data += 3, p += 4) {
+		p[0] = data[0];
+		p[1] = data[1];
+		p[2] = data[2];
+		p[3] = 255;
 	}
 	free(r);
 	return (o);
