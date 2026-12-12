@@ -261,6 +261,25 @@ if os.path.isdir('/dev/shm'):
             sent(client.data)[0])
         test.wait(lambda: not glob.glob(shm))
 
+    # Replies for image IDs 31 and 32 reach SHM tracking after startup probes.
+    with image_test(sys.argv[1]) as test:
+        client = test.attach(kitty_graphics=True, kitty_shm=True)
+        terminal = KittyTerminal()
+        pid = test.run('display-message', '-p', '#{pid}')
+        shm = '/dev/shm/tmux-kitty-%s-*' % pid
+        for idx in range(1, 33):
+            test.emit(frame(red if idx % 2 else blue))
+            ids = sent(client.data)
+            assert ids, idx
+            if int(ids[-1]) in (31, 32):
+                assert glob.glob(shm), ids[-1]
+                os.write(client.fd, b'\033_Gi=%s;ENOENT:not found\033\\' %
+                    ids[-1])
+                test.wait(lambda: not glob.glob(shm))
+            else:
+                terminal.feed(client.data)
+                os.write(client.fd, b'\033_Gi=%s;OK\033\\' % ids[-1])
+
     # An incoming t=s,f=24 SHM image forwards directly as f=24 SHM and still
     # decodes cleanly for a non-SHM client from the held fd.
     with image_test(sys.argv[1]) as test:

@@ -1790,7 +1790,6 @@ tty_keys_kitty_graphics(struct tty *tty, const char *buf, size_t len,
 	static const char	 query[] = "i=31;";
 	static const char	 shm_query[] = "i=32;";
 	size_t			 i, end, qlen = (sizeof query) - 1;
-	int			 ok;
 
 	*size = 0;
 	for (i = 0; i < (sizeof prefix) - 1; i++) {
@@ -1815,17 +1814,18 @@ tty_keys_kitty_graphics(struct tty *tty, const char *buf, size_t len,
 
 	log_debug("%s: received Kitty graphics response %.*s", c->name,
 	    (int)*size, buf);
-	if (end - i < qlen)
-		return (0);
-	ok = (end - i == qlen + 2 && memcmp(buf + i + qlen, "OK", 2) == 0);
-	if (memcmp(buf + i, query, qlen) == 0) {
-		if (ok && (~tty->flags & TTY_HAVEKITTYGRAPHICS)) {
+	if ((~tty->flags & TTY_HAVEKITTYGRAPHICS) &&
+	    end - i >= qlen && memcmp(buf + i, query, qlen) == 0) {
+		if (end - i == qlen + 2 &&
+		    memcmp(buf + i + qlen, "OK", 2) == 0) {
 			tty_parse_client_features(c, "kittygraphics", ",");
 			tty_update_features(tty);
 		}
 		tty->flags |= TTY_HAVEKITTYGRAPHICS;
-	} else if (memcmp(buf + i, shm_query, qlen) == 0) {
-		if (ok && (~tty->flags & TTY_HAVEKITTYSHM)) {
+	} else if ((~tty->flags & TTY_HAVEKITTYSHM) &&
+		   end - i >= qlen && memcmp(buf + i, shm_query, qlen) == 0) {
+		if (end - i == qlen + 2 &&
+		    memcmp(buf + i + qlen, "OK", 2) == 0) {
 			tty_parse_client_features(c, "kittyshm", ",");
 			tty_update_features(tty);
 		}
