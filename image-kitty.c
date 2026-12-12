@@ -216,6 +216,7 @@ struct kitty_image_cache {
 	int					upload;
 	int					 virtual;
 	struct kitty_source_cache		*source;
+	struct image_geom			 geom;
 	u_int					xpixel;
 	u_int					ypixel;
 	u_int					next_placement;
@@ -726,6 +727,7 @@ kitty_get_image(struct tty *tty, struct image *im, uint64_t index)
 	entry->order_id = image_get_order_id(im);
 	entry->zindex = image_get_zindex(im);
 	entry->index = index;
+	entry->geom = *image_get_geometry(im);
 	entry->upload = 1;
 	entry->xpixel = tty->xpixel;
 	if (entry->xpixel == 0)
@@ -775,7 +777,6 @@ static void
 kitty_send_placement(struct tty *tty, struct kitty_image_cache *entry,
     struct kitty_placement_cache *kpl)
 {
-	struct image		*im;
 	struct image_geom	*ig;
 	char			 s[256], z[32] = "", cells[32] = "";
 	u_int			 px, py, w, h, px1, py1;
@@ -783,10 +784,7 @@ kitty_send_placement(struct tty *tty, struct kitty_image_cache *entry,
 
 	xsnprintf(cells, sizeof cells, ",c=%u,r=%u", kpl->w, kpl->h);
 	if (entry->source != NULL) {
-		im = image_find(entry->image_id);
-		if (im == NULL)
-			return;
-		ig = image_get_geometry(im);
+		ig = &entry->geom;
 		if (kitty_is_native(ig, entry)) {
 			/*
 			 * The last row or column of cells may be partly
