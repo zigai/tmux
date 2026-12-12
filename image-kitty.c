@@ -44,6 +44,7 @@
  * replies. The oldest are unlinked by tmux in case the terminal never does.
  */
 #define KITTY_SHM_SLOTS 64
+#define KITTY_SHM_MAX_INFLIGHT 2
 
 /* Default time to show a new frame, in milliseconds. */
 #define KITTY_FRAME_GAP 40
@@ -479,36 +480,83 @@ kitty_shm_probe_free(struct tty *tty)
 	}
 }
 
-/*
- * Send pixels in a shared memory object as one command, if the terminal can
- * read it. Returns 0 if the pixels must be sent another way.
- */
+/* Copy data from an open file descriptor into a new shared memory object. */
 static int
-kitty_send_shm(struct tty *tty, char action, u_int format, u_int w, u_int h,
-    u_int id, const char *extra, const u_char *pixels, size_t total)
+kitty_shm_copy_fd(const char *name, int src_fd, size_t size)
+{
+	u_char	*buf;
+	size_t	 done = 0, chunk, wdone;
+	ssize_t	 r, w;
+	int	 fd;
+
+	fd = shm_open(name, O_CREAT|O_EXCL|O_RDWR, 0600);
+	if (fd == -1) {
+		log_debug("%s: failed to create %s", __func__, name);
+		return (-1);
+	}
+	buf = xmalloc(65536);
+	while (done < size) {
+		chunk = size - done;
+		if (chunk > 65536)
+			chunk = 65536;
+		r = pread(src_fd, buf, chunk, done);
+		if (r == -1 && errno == EINTR)
+			continue;
+		if (r <= 0)
+			goto fail;
+		wdone = 0;
+		while (wdone < (size_t)r) {
+			w = pwrite(fd, buf + wdone, (size_t)r - wdone,
+			    done + wdone);
+			if (w == -1 && errno == EINTR)
+				continue;
+			if (w <= 0)
+				goto fail;
+			wdone += w;
+		}
+		done += r;
+	}
+	free(buf);
+	close(fd);
+	return (0);
+
+fail:
+	log_debug("%s: failed to copy %s", __func__, name);
+	free(buf);
+	close(fd);
+	kitty_shm_unlink(name);
+	return (-1);
+}
+
+/* Send an existing shared memory object as one command. Takes ownership of name. */
+static int
+kitty_send_shm_object(struct tty *tty, char action, u_int format, u_int w,
+    u_int h, u_int id, const char *extra, char *name)
 {
 	struct kitty_output	*ko = kitty_get_output(tty);
 	struct kitty_shm_slot	*slot = &ko->shm[ko->shm_next];
-	char			 name[64], s[256];
+	char			 s[256];
 
-	if (tty->term == NULL || (~tty->term->flags & TERM_KITTYSHM))
+	if (tty->term == NULL || (~tty->term->flags & TERM_KITTYSHM)) {
+		kitty_shm_unlink(name);
+		free(name);
 		return (0);
+	}
 
 	/*
 	 * An object sent in this output may not have been read yet, so never
 	 * remove one to make room.
 	 */
 	if (slot->name != NULL) {
-		if (slot->generation == ko->shm_generation)
+		if (slot->generation == ko->shm_generation) {
+			kitty_shm_unlink(name);
+			free(name);
 			return (0);
+		}
 		kitty_shm_slot_free(slot, 1);
 	}
 
-	xsnprintf(name, sizeof name, "/tmux-kitty-%ld-%u", (long)getpid(),
-	    ++kitty_next_shm);
-	if (kitty_shm_write(name, pixels, total) != 0)
-		return (0);
-	slot->name = xstrdup(name);
+	slot->name = name;
 	slot->generation = ko->shm_generation;
 	slot->id = id;
 	slot->transmit = (action == 't');
@@ -523,6 +571,53 @@ kitty_send_shm(struct tty *tty, char action, u_int format, u_int w, u_int h,
 	kitty_shm_put_name(tty, name);
 	tty_puts(tty, "\033\\");
 	return (1);
+}
+
+/*
+ * Send pixels in a shared memory object as one command, if the terminal can
+ * read it. Returns 0 if the pixels must be sent another way.
+ */
+static int
+kitty_send_shm(struct tty *tty, char action, u_int format, u_int w, u_int h,
+    u_int id, const char *extra, const u_char *pixels, size_t total)
+{
+	struct kitty_output	*ko = kitty_get_output(tty);
+	struct kitty_shm_slot	*slot = &ko->shm[ko->shm_next];
+	char			 name[64];
+
+	if (tty->term == NULL || (~tty->term->flags & TERM_KITTYSHM))
+		return (0);
+	if (slot->name != NULL && slot->generation == ko->shm_generation)
+		return (0);
+
+	xsnprintf(name, sizeof name, "/tmux-kitty-%ld-%u", (long)getpid(),
+	    ++kitty_next_shm);
+	if (kitty_shm_write(name, pixels, total) != 0)
+		return (0);
+	return (kitty_send_shm_object(tty, action, format, w, h, id, extra,
+	    xstrdup(name)));
+}
+
+/* Send raw pixels from an open file descriptor via a new shared memory object. */
+static int
+kitty_send_shm_fd(struct tty *tty, char action, u_int format, u_int w, u_int h,
+    u_int id, const char *extra, int src_fd, size_t total)
+{
+	struct kitty_output	*ko = kitty_get_output(tty);
+	struct kitty_shm_slot	*slot = &ko->shm[ko->shm_next];
+	char			 name[64];
+
+	if (tty->term == NULL || (~tty->term->flags & TERM_KITTYSHM))
+		return (0);
+	if (slot->name != NULL && slot->generation == ko->shm_generation)
+		return (0);
+
+	xsnprintf(name, sizeof name, "/tmux-kitty-%ld-%u", (long)getpid(),
+	    ++kitty_next_shm);
+	if (kitty_shm_copy_fd(name, src_fd, total) != 0)
+		return (0);
+	return (kitty_send_shm_object(tty, action, format, w, h, id, extra,
+	    xstrdup(name)));
 }
 
 /*
@@ -580,7 +675,7 @@ kitty_busy(struct tty *tty)
 {
 	struct kitty_output	*ko = tty->image_data;
 	struct kitty_shm_slot	*slot;
-	u_int			 i;
+	u_int			 i, inflight = 0;
 
 	if (ko == NULL || !ko->shm_replies)
 		return (0);
@@ -591,7 +686,8 @@ kitty_busy(struct tty *tty)
 		    slot->replied ||
 		    slot->generation == ko->shm_generation)
 			continue;
-		if (kitty_shm_exists(slot->name))
+		if (kitty_shm_exists(slot->name) &&
+		    ++inflight >= KITTY_SHM_MAX_INFLIGHT)
 			return (1);
 	}
 	return (0);
@@ -1201,7 +1297,7 @@ kitty_can_use_source(struct kitty_output *ko, struct image *im,
 	root = image_get_root(im);
 	if (image_get_frame_count(root) != 1)
 		return (0);
-	if (image_get_frame_pixels(root, 0) == NULL)
+	if (!image_has_pixels(root))
 		return (0);
 	ig = image_get_geometry(im);
 	sg = image_get_geometry(root);
@@ -1305,13 +1401,33 @@ kitty_get_source(struct tty *tty, struct image *root)
 	struct kitty_output		*ko = kitty_get_output(tty);
 	struct kitty_source_cache	*src;
 	struct image_geom		*sg = image_get_geometry(root);
+	char				*shm_name;
 	u_char				*pixels;
+	size_t				 shm_size;
 	u_int				 root_id = image_get_id(root), id;
+	u_int				 shm_fmt;
+	int				 shm_fd, sent;
 
 	TAILQ_FOREACH(src, &ko->sources, entry) {
 		if (src->root_id == root_id &&
 		    src->generation == image_get_frame_generation(root, 0))
 			return (src);
+	}
+
+	if (tty->term != NULL && (tty->term->flags & TERM_KITTYSHM) &&
+	    image_take_shm(root, &shm_name, &shm_fd, &shm_fmt, &shm_size)) {
+		do
+			id = ++ko->next_id;
+		while (id == 0);
+		if (shm_name != NULL) {
+			sent = kitty_send_shm_object(tty, 't', shm_fmt,
+			    sg->src_w, sg->src_h, id, "", shm_name);
+		} else {
+			sent = kitty_send_shm_fd(tty, 't', shm_fmt, sg->src_w,
+			    sg->src_h, id, "", shm_fd, shm_size);
+		}
+		if (sent)
+			goto uploaded;
 	}
 
 	pixels = image_get_frame_pixels(root, 0);
@@ -1323,6 +1439,7 @@ kitty_get_source(struct tty *tty, struct image *root)
 	if (!kitty_send_source(tty, id, pixels, sg->src_w, sg->src_h))
 		return (NULL);
 
+uploaded:
 	src = xcalloc(1, sizeof *src);
 	src->root_id = root_id;
 	src->generation = image_get_frame_generation(root, 0);
@@ -3805,6 +3922,91 @@ kitty_handle_place(struct kitty_state *ks, struct kitty_command *cmd,
 	return (m);
 }
 
+/*
+ * Adopt an uncompressed raw shared memory object for zero-copy forwarding.
+ * Returns 1 if adopted, 0 to fall back to kitty_load, or -1 on error.
+ */
+#ifdef __linux__
+static int
+kitty_adopt_shm(struct kitty_command *cmd, struct kitty_data *name, int *fdp,
+    char **namep, size_t *sizep, const char **m)
+{
+	struct stat	 st;
+	char		*path, dst_name[64], src_path[PATH_MAX];
+	char		 dst_path[PATH_MAX];
+	const char	*base;
+	size_t		 raw_size, limit;
+	u_int		 bytes;
+	int		 fd, ret = 0;
+
+	if (cmd->transmission != 's' || cmd->compression != '\0' ||
+	    cmd->data_offset != 0 || cmd->pixel_width == 0 ||
+	    cmd->pixel_height == 0)
+		return (0);
+	if (cmd->format != KITTY_FORMAT_RGB && cmd->format != KITTY_FORMAT_RGBA)
+		return (0);
+	if (name->size == 0 || name->size > NAME_MAX ||
+	    memchr(name->data, '\0', name->size) != NULL)
+		return (0);
+
+	bytes = kitty_format_bytes(cmd->format);
+	limit = options_get_number(global_options, "image-size-limit");
+	if ((uint64_t)cmd->pixel_width * cmd->pixel_height > limit / 4) {
+		*m = "EINVAL: dimensions too large";
+		return (-1);
+	}
+	raw_size = (size_t)cmd->pixel_width * cmd->pixel_height * bytes;
+	if (cmd->data_size != 0 && cmd->data_size != raw_size)
+		return (0);
+
+	path = xstrndup(name->data, name->size);
+	base = (path[0] == '/' ? path + 1 : path);
+	if (base[0] == '\0' || strchr(base, '/') != NULL ||
+	    strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+		free(path);
+		return (0);
+	}
+
+	fd = shm_open(path, O_RDONLY, 0);
+	if (fd == -1) {
+		log_debug("%s: failed to open %s", __func__, path);
+		free(path);
+		*m = "EINVAL: invalid data";
+		return (-1);
+	}
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_size < 0 || (uint64_t)st.st_size != raw_size) {
+		close(fd);
+		free(path);
+		return (0);
+	}
+
+	xsnprintf(dst_name, sizeof dst_name, "/tmux-kitty-%ld-%u",
+	    (long)getpid(), ++kitty_next_shm);
+	xsnprintf(src_path, sizeof src_path, "/dev/shm/%s", base);
+	xsnprintf(dst_path, sizeof dst_path, "/dev/shm/%s", dst_name + 1);
+	if (link(src_path, dst_path) == 0) {
+		shm_unlink(path);
+		*fdp = fd;
+		*namep = xstrdup(dst_name);
+		*sizep = raw_size;
+		ret = 1;
+	} else
+		close(fd);
+	free(path);
+	return (ret);
+}
+#endif
+#ifndef __linux__
+static int
+kitty_adopt_shm(__unused struct kitty_command *cmd,
+    __unused struct kitty_data *name, __unused int *fdp, __unused char **namep,
+    __unused size_t *sizep, __unused const char **m)
+{
+	return (0);
+}
+#endif
+
 /* Store a completed upload, and place it for a transmit and display. */
 static const char *
 kitty_handle_transmit(struct kitty_state *ks, struct kitty_command *cmd,
@@ -3816,13 +4018,22 @@ kitty_handle_transmit(struct kitty_state *ks, struct kitty_command *cmd,
 	struct kitty_image_map	*map = NULL;
 	struct image		*src, *im = NULL;
 	const char		*m;
-	u_char			*p;
+	char			*shm_name = NULL;
+	u_char			*p = NULL;
+	size_t			 shm_size = 0;
 	u_int			 sx, sy;
 	uint64_t		 cw, ch;
+	int			 shm_fd = -1, adopted;
 
-	p = kitty_load(cmd, wp, payload, &m);
-	if (p == NULL)
+	adopted = kitty_adopt_shm(cmd, payload, &shm_fd, &shm_name, &shm_size,
+	    &m);
+	if (adopted < 0)
 		return (m);
+	if (adopted == 0) {
+		p = kitty_load(cmd, wp, payload, &m);
+		if (p == NULL)
+			return (m);
+	}
 
 	cw = (w->xpixel == 0 ? 8 : w->xpixel);
 	ch = (w->ypixel == 0 ? 16 : w->ypixel);
@@ -3832,6 +4043,12 @@ kitty_handle_transmit(struct kitty_state *ks, struct kitty_command *cmd,
 	ch *= sy;
 	if (cw > UINT_MAX || ch > UINT_MAX || sx > USHRT_MAX ||
 	    sy > USHRT_MAX) {
+		if (shm_name != NULL) {
+			kitty_shm_unlink(shm_name);
+			free(shm_name);
+		}
+		if (shm_fd != -1)
+			close(shm_fd);
 		free(p);
 		return ("EINVAL: dimensions too large");
 	}
@@ -3841,10 +4058,21 @@ kitty_handle_transmit(struct kitty_state *ks, struct kitty_command *cmd,
 	ig.canvas_height = ch;
 	ig.sx = sx;
 	ig.sy = sy;
-	src = image_create(IMAGE_TYPE_KITTY, &ig, p);
-	if (src == NULL) {
-		free(p);
-		return ("ENOMEM: out of memory");
+	if (adopted) {
+		src = image_create_shm(IMAGE_TYPE_KITTY, &ig, shm_fd, shm_name,
+		    cmd->format, shm_size);
+		if (src == NULL) {
+			kitty_shm_unlink(shm_name);
+			free(shm_name);
+			close(shm_fd);
+			return ("ENOMEM: out of memory");
+		}
+	} else {
+		src = image_create(IMAGE_TYPE_KITTY, &ig, p);
+		if (src == NULL) {
+			free(p);
+			return ("ENOMEM: out of memory");
+		}
 	}
 	image_set_transient(src, cmd->hints & KITTY_HINT_TRANSIENT);
 	image_set_opaque(src, cmd->format == KITTY_FORMAT_RGB);

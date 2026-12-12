@@ -70,7 +70,7 @@ class KittyTerminal(Terminal):
                 self.loaded()
         elif action in (b't', b'f'):
             assert sep and len(payload) <= 4096, (fields, len(payload))
-            assert image and fields[b'f'] == b'32', fields
+            assert image and fields[b'f'] in (b'24', b'32'), fields
             # Shared memory uploads ask for a reply once read.
             assert fields.get(b'q') == (None if fields.get(b't') == b's'
                 else b'2'), fields
@@ -145,7 +145,15 @@ class KittyTerminal(Terminal):
         raw = bytes(self.loading)
         if fields.get(b'o') == b'z':
             raw = zlib.decompress(raw)
-        assert len(raw) == width * height * 4
+        if fields[b'f'] == b'24':
+            assert len(raw) == width * height * 3
+            rgba = bytearray(width * height * 4)
+            for i in range(width * height):
+                rgba[i * 4:i * 4 + 3] = raw[i * 3:i * 3 + 3]
+                rgba[i * 4 + 3] = 255
+            raw = bytes(rgba)
+        else:
+            assert len(raw) == width * height * 4
         image, data = int(fields[b'i']), raw
         if fields.get(b'a', b't') == b't':
             self.images[image] = width, height, data

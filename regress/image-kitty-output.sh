@@ -221,8 +221,9 @@ if os.path.isdir('/dev/shm'):
         assert not glob.glob(shm), glob.glob(shm)
         assert not glob.glob('/dev/shm/tmux-kitty-probe-%s-*' % pid)
 
-    # Once the terminal replies to uploads, drawing waits until it has read
-    # the last one, so no unread upload is removed to make room.
+    # Once the terminal replies to uploads, up to two unread uploads may be in
+    # flight at once before drawing waits, so no unread upload is removed to
+    # make room.
     def frame(colour):
         return b'\033[H' + kitty('a=T,i=1,f=32,s=12,v=20,C=1',
             bytes((*colour, 255)) * 240)
@@ -239,13 +240,16 @@ if os.path.isdir('/dev/shm'):
         terminal.feed(client.data)
         os.write(client.fd, b'\033_Gi=%s;OK\033\\' % sent(client.data)[0])
         test.emit(frame(blue))
-        unread = bytes(client.data)
-        assert len(sent(unread)) == 1 and len(glob.glob(shm)) == 1, unread
+        unread1 = bytes(client.data)
+        assert len(sent(unread1)) == 1 and len(glob.glob(shm)) == 1, unread1
+        test.emit(frame((255, 255, 0)))
+        unread2 = bytes(client.data)
+        assert len(sent(unread2)) == 1 and len(glob.glob(shm)) == 2, unread2
         test.emit(frame(green))
         client.read(0.3)
-        assert not sent(client.data), 'drew before the last upload was read'
+        assert not sent(client.data), 'drew past the two-frame pipeline limit'
         start = len(client.data)
-        terminal.feed(unread + client.data)
+        terminal.feed(unread1 + unread2 + client.data)
         test.wait(lambda: sent(client.data[start:]))
         client.read(0.2)
         terminal.feed(client.data[start:])
@@ -256,6 +260,33 @@ if os.path.isdir('/dev/shm'):
         os.write(client.fd, b'\033_Gi=%s;ENOENT:not found\033\\' %
             sent(client.data)[0])
         test.wait(lambda: not glob.glob(shm))
+
+    # An incoming t=s,f=24 SHM image forwards directly as f=24 SHM and still
+    # decodes cleanly for a non-SHM client from the held fd.
+    with image_test(sys.argv[1]) as test:
+        shm_client = test.attach(term='xterm-256color', kitty_graphics=True,
+            kitty_shm=True)
+        inline_client = test.attach(term='tmux-256color', kitty_graphics=True,
+            kitty_shm=False)
+        terminal = KittyTerminal()
+        in_name = '/tmux-test-in-%d' % os.getpid()
+        in_path = '/dev/shm' + in_name
+        try:
+            with open(in_path, 'wb') as f:
+                f.write(bytes(blue) * 240)
+            test.emit(b'\033[H' +
+                kitty('a=T,t=s,f=24,s=12,v=20,C=1', in_name.encode()))
+        finally:
+            if os.path.exists(in_path):
+                os.unlink(in_path)
+        assert not os.path.exists(in_path), 'input SHM object not unlinked'
+        assert re.search(rb'\033_Ga=t,t=s,f=24,s=12,v=20,i=\d+;',
+            shm_client.data), shm_client.data
+        terminal.feed(shm_client.data)
+        terminal.check(rectangle(blue, w=12, h=20))
+        inline_term = KittyTerminal()
+        inline_term.feed(inline_client.data)
+        inline_term.check(rectangle(blue, w=12, h=20))
 
 # Graphics replies from the terminal are not passed to the pane as keys.
 with image_test(sys.argv[1]) as test:

@@ -134,6 +134,8 @@ struct image_rect {
 
 /* image.c */
 struct image	*image_create(enum image_type, struct image_geom *, u_char *);
+struct image		*image_create_shm(enum image_type, struct image_geom *,
+    int, char *, u_int, size_t);
 struct image		*image_create_with_parent(enum image_type,
     struct image *, struct image_geom *);
 struct image	*image_find(u_int);
@@ -165,6 +167,9 @@ void		 image_get_pixel_area(struct image *, u_int, u_int, u_int,
 		     u_int, u_int *, u_int *, u_int *, u_int *);
 u_int			 image_get_frame_count(struct image *);
 u_int			 image_get_frame(struct image *);
+int			 image_has_pixels(struct image *);
+int			 image_take_shm(struct image *, char **, int *,
+    u_int *, size_t *);
 u_char			*image_get_frame_pixels(struct image *, u_int);
 u_int			 image_get_frame_id(struct image *, u_int);
 u_int			 image_get_frame_generation(struct image *, u_int);

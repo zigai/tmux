@@ -18,11 +18,14 @@
  */
 
 #include <sys/types.h>
+#include <sys/mman.h>
 
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "tmux.h"
 
@@ -85,6 +88,10 @@ struct image {
 	struct image_frame	*frames;
 	u_int			 nframes;
 	u_int			 frame;
+	int			 shm_fd;
+	char			*shm_name;
+	u_int			 shm_format;
+	size_t			 shm_size;
 	enum image_animation	 animation;
 	u_int			 loops;
 	u_int			 loop;
@@ -348,6 +355,7 @@ image_alloc(enum image_type type, struct image_geom *ig, size_t stride)
 	im->geom = *ig;
 	im->stride = stride;
 	im->size = (ig->src_h - 1) * stride + ig->src_w * 4;
+	im->shm_fd = -1;
 	TAILQ_INIT(&im->children);
 	RB_INSERT(images, &images, im);
 	image_count++;
@@ -357,7 +365,7 @@ image_alloc(enum image_type type, struct image_geom *ig, size_t stride)
 /* Create an image, either with pixels or sharing a parent's frames. */
 static struct image *
 image_new(enum image_type type, struct image *parent, struct image_geom *ig,
-    size_t stride, u_char *pixels)
+    size_t stride, u_char *pixels, int shm_backed)
 {
 	struct image	*im;
 	size_t		 size = 0, limit;
@@ -367,7 +375,8 @@ image_new(enum image_type type, struct image *parent, struct image_geom *ig,
 		return (NULL);
 	if (ig->canvas_width == 0 || ig->canvas_height == 0)
 		return (NULL);
-	if (ig->sx == 0 || ig->sy == 0 || (parent == NULL && pixels == NULL))
+	if (ig->sx == 0 || ig->sy == 0 ||
+	    (parent == NULL && pixels == NULL && !shm_backed))
 		return (NULL);
 	if ((uint64_t)ig->src_w * ig->src_h > limit / 4)
 		return (NULL);
@@ -407,7 +416,26 @@ image_new(enum image_type type, struct image *parent, struct image_geom *ig,
 struct image *
 image_create(enum image_type type, struct image_geom *ig, u_char *pixels)
 {
-	return (image_new(type, NULL, ig, ig->src_w * 4, pixels));
+	return (image_new(type, NULL, ig, ig->src_w * 4, pixels, 0));
+}
+
+/* Create a single-frame image backed by a raw shared memory object. */
+struct image *
+image_create_shm(enum image_type type, struct image_geom *ig, int fd,
+    char *name, u_int format, size_t shm_size)
+{
+	struct image	*im;
+
+	if (fd == -1 || (format != 24 && format != 32) || shm_size == 0)
+		return (NULL);
+	im = image_new(type, NULL, ig, ig->src_w * 4, NULL, 1);
+	if (im == NULL)
+		return (NULL);
+	im->shm_fd = fd;
+	im->shm_name = name;
+	im->shm_format = format;
+	im->shm_size = shm_size;
+	return (im);
 }
 
 /* Create an image showing part of a parent image. */
@@ -415,7 +443,69 @@ struct image *
 image_create_with_parent(enum image_type type, struct image *parent,
     struct image_geom *ig)
 {
-	return (image_new(type, parent, ig, parent->stride, NULL));
+	return (image_new(type, parent, ig, parent->stride, NULL, 0));
+}
+
+/* Release any shared memory backing held by a root image. */
+static void
+image_shm_release(struct image *im)
+{
+	if (im->shm_name != NULL) {
+		shm_unlink(im->shm_name);
+		free(im->shm_name);
+		im->shm_name = NULL;
+	}
+	if (im->shm_fd != -1) {
+		close(im->shm_fd);
+		im->shm_fd = -1;
+	}
+	im->shm_format = 0;
+	im->shm_size = 0;
+}
+
+/* Lazily decode a shared memory backed image into RGBA pixels. */
+static u_char *
+image_ensure_pixels(struct image *im)
+{
+	u_char	*buf, *p = NULL;
+	void	*map;
+	size_t	 done = 0, limit;
+	ssize_t	 n;
+
+	im = image_get_root(im);
+	if (im->frames[0].pixels != NULL)
+		return (im->frames[0].pixels);
+	if (im->shm_fd == -1)
+		return (NULL);
+
+	limit = options_get_number(global_options, "image-size-limit");
+	map = mmap(NULL, im->shm_size, PROT_READ, MAP_PRIVATE, im->shm_fd, 0);
+	if (map != MAP_FAILED) {
+		p = image_raw_decode(map, im->shm_size, limit, im->shm_format,
+		    im->geom.src_w, im->geom.src_h, 0);
+		munmap(map, im->shm_size);
+	} else {
+		buf = xmalloc(im->shm_size);
+		while (done < im->shm_size) {
+			n = pread(im->shm_fd, buf + done, im->shm_size - done,
+			    done);
+			if (n == -1 && errno == EINTR)
+				continue;
+			if (n <= 0)
+				break;
+			done += n;
+		}
+		if (done == im->shm_size) {
+			p = image_raw_decode(buf, im->shm_size, limit,
+			    im->shm_format, im->geom.src_w, im->geom.src_h, 0);
+		}
+		free(buf);
+	}
+	if (p != NULL) {
+		im->frames[0].pixels = p;
+		image_shm_release(im);
+	}
+	return (im->frames[0].pixels);
 }
 
 /* Add a reference to an image. */
@@ -442,6 +532,7 @@ image_free(struct image *im)
 		if (im->parent == NULL) {
 			if (evtimer_initialized(&im->timer))
 				evtimer_del(&im->timer);
+			image_shm_release(im);
 			image_size -= im->size * im->nframes;
 			for (i = 0; i < im->nframes; i++)
 				free(im->frames[i].pixels);
@@ -478,8 +569,12 @@ image_frame_pixels(struct image *im, u_int n)
 
 	if (im->parent != NULL)
 		base = image_frame_pixels(im->parent, n);
+	else if (n == 0 && im->frames[0].pixels == NULL)
+		base = image_ensure_pixels(im);
 	else
 		base = im->frames[n].pixels;
+	if (base == NULL)
+		return (NULL);
 	return (base + im->geom.src_y * im->stride + im->geom.src_x * 4);
 }
 
@@ -567,6 +662,7 @@ image_get_frame_pixel(struct image *im, u_int n, u_int x, u_int y, u_int w,
 {
 	static u_char		 empty[4];
 	struct image_geom	*ig = &im->geom;
+	u_char			*base;
 	double			 px, py;
 	u_int			 sx, sy;
 
@@ -576,7 +672,10 @@ image_get_frame_pixel(struct image *im, u_int n, u_int x, u_int y, u_int w,
 		return (empty);
 	sx = px;
 	sy = py;
-	return (image_frame_pixels(im, n) + sy * im->stride + sx * 4);
+	base = image_frame_pixels(im, n);
+	if (base == NULL)
+		return (empty);
+	return (base + sy * im->stride + sx * 4);
 }
 
 /* Calculate the cell size. */
@@ -625,6 +724,31 @@ u_int
 image_get_frame(struct image *im)
 {
 	return (image_get_root(im)->frame);
+}
+
+/* Check whether an image has pixels available without decoding them. */
+int
+image_has_pixels(struct image *im)
+{
+	im = image_get_root(im);
+	return (im->nframes > 0 &&
+	    (im->frames[0].pixels != NULL || im->shm_fd != -1));
+}
+
+/* Claim a root image's shared memory backing for direct terminal upload. */
+int
+image_take_shm(struct image *im, char **name, int *fd, u_int *format,
+    size_t *size)
+{
+	im = image_get_root(im);
+	if (im->nframes != 1 || im->shm_fd == -1)
+		return (0);
+	*name = im->shm_name;
+	im->shm_name = NULL;
+	*fd = im->shm_fd;
+	*format = im->shm_format;
+	*size = im->shm_size;
+	return (1);
 }
 
 /* Get the full pixels of a frame, or NULL if there is no such frame. */
@@ -787,6 +911,8 @@ image_add_frame(struct image *im, u_char *pixels, u_int gap)
 	struct image_frame	*f;
 
 	im = image_get_root(im);
+	if (im->shm_fd != -1 && image_ensure_pixels(im) == NULL)
+		return (-1);
 	if (image_check_limits(im, im->size, 0) != 0)
 		return (-1);
 
@@ -835,6 +961,8 @@ image_frame_changed(struct image *im, u_int n)
 	im = image_get_root(im);
 	if (n >= im->nframes)
 		return;
+	if (n == 0 && im->shm_fd != -1)
+		image_shm_release(im);
 	im->frames[n].generation = ++image_next_frame;
 	im->opaque = 0;
 	if (n == im->frame) {
