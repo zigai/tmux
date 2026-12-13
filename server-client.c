@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "server-reload.h"
 
 static void	server_client_free(int, short, void *);
 static void	server_client_check_pane_resize(struct window_pane *);
@@ -506,11 +507,13 @@ server_client_lost(struct client *c)
 	}
 	server_client_unref(c);
 
-	server_add_accept(0); /* may be more file descriptors now */
+	if (!server_reload_pending()) {
+		server_add_accept(0); /* may be more file descriptors now */
 
-	recalculate_sizes();
-	server_check_unattached();
-	server_update_socket();
+		recalculate_sizes();
+		server_check_unattached();
+		server_update_socket();
+	}
 }
 
 /* Remove reference from a client. */
@@ -600,6 +603,28 @@ server_client_exec(struct client *c, const char *cmd)
 	memcpy(msg + cmdsize, shell, shellsize);
 
 	proc_send(c->peer, MSG_EXEC, -1, msg, cmdsize + shellsize);
+	free(msg);
+}
+
+/* Tell an attached client to re-exec and reattach after server reload. */
+void
+server_client_reload(struct client *c, const char *bin_path)
+{
+	struct session	*s = c->session;
+	char		*msg, target[32];
+	size_t		 binsize, targetsize;
+
+	if (s == NULL || bin_path == NULL || *bin_path == '\0')
+		return;
+	binsize = strlen(bin_path) + 1;
+	xsnprintf(target, sizeof target, "$%u", s->id);
+	targetsize = strlen(target) + 1;
+
+	msg = xmalloc(binsize + targetsize);
+	memcpy(msg, bin_path, binsize);
+	memcpy(msg + binsize, target, targetsize);
+
+	proc_send(c->peer, MSG_RELOAD, -1, msg, binsize + targetsize);
 	free(msg);
 }
 
@@ -3153,7 +3178,8 @@ server_client_dispatch(struct imsg *imsg, void *arg)
 		if (datalen != 0)
 			goto bad;
 		server_client_set_session(c, NULL);
-		recalculate_sizes();
+		if (!server_reload_pending())
+			recalculate_sizes();
 		tty_close(&c->tty);
 		proc_send(c->peer, MSG_EXITED, -1, NULL, 0);
 		break;

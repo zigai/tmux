@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "server-reload.h"
 
 /*
  * Main server functions.
@@ -311,10 +312,16 @@ server_loop(void)
 
 	server_client_loop();
 
+	if (server_reload_pending()) {
+		server_reload_check_ready();
+		return (0);
+	}
+
 	if (!options_get_number(global_options, "exit-empty") && !server_exit)
 		return (0);
 
-	if (!options_get_number(global_options, "exit-unattached")) {
+	if (!options_get_number(global_options, "exit-unattached") ||
+	    server_reload_inhibit_unattached()) {
 		if (!RB_EMPTY(&sessions))
 			return (0);
 	}
@@ -458,6 +465,98 @@ server_add_accept(int timeout)
 		    server_accept, NULL);
 		event_add(&server_ev_accept, &tv);
 	}
+}
+
+void
+server_stop_accept(void)
+{
+	if (event_initialized(&server_ev_accept))
+		event_del(&server_ev_accept);
+}
+
+int
+server_reload_request(const char *bin_path, char **cause)
+{
+	struct server_reload_meta	meta;
+
+	meta.server_fd = server_fd;
+	meta.socket_dev = server_socket_dev;
+	meta.socket_ino = server_socket_ino;
+	meta.created_socket = server_created_socket;
+	meta.client_flags = server_client_flags;
+	return (server_reload_schedule(bin_path, &meta, cause));
+}
+
+void
+server_start_reloaded(struct event_base *base, int fd)
+{
+	struct stat			 sb;
+	struct server_reload_meta	 meta;
+	struct timeval			 tv = { .tv_sec = 3600 };
+	char				*cause = NULL;
+
+	if (event_reinit(base) != 0)
+		fatalx("event_reinit failed");
+	server_proc = proc_start("server");
+	proc_set_signals(server_proc, server_signal);
+
+	if (log_get_level() > 1)
+		tty_create_log();
+	if (pledge("stdio rpath wpath cpath fattr unix getpw recvfd proc exec "
+	    "tty ps", NULL) != 0)
+		fatal("pledge failed");
+
+	input_key_build();
+	utf8_update_width_cache();
+	RB_INIT(&windows);
+	RB_INIT(&all_window_panes);
+	TAILQ_INIT(&clients);
+	RB_INIT(&sessions);
+	key_bindings_init();
+	control_build_events();
+	hooks_build_events();
+	program_status_build_events();
+	TAILQ_INIT(&message_log);
+	gettimeofday(&start_time, NULL);
+
+	server_acl_init();
+
+	if (server_reload_restore(fd, &meta, &cause) != 0) {
+		fprintf(stderr, "server reload restore failed: %s\n",
+		    cause != NULL ? cause : "unknown");
+		fatalx("server reload restore failed: %s",
+		    cause != NULL ? cause : "unknown");
+	}
+
+	server_fd = meta.server_fd;
+	server_socket_dev = meta.socket_dev;
+	server_socket_ino = meta.socket_ino;
+	server_created_socket = meta.created_socket;
+	server_client_flags = meta.client_flags;
+
+	if (server_fd != -1)
+		server_update_socket();
+
+	server_child_signal();
+	server_reload_start_grace();
+	start_cfg();
+
+	evtimer_set(&server_ev_tidy, server_tidy_event, NULL);
+	evtimer_add(&server_ev_tidy, &tv);
+
+	server_add_accept(0);
+	proc_loop(server_proc, server_loop);
+
+	job_kill_all();
+	prompt_save_history();
+
+	if (server_created_socket &&
+	    stat(socket_path, &sb) == 0 &&
+	    sb.st_dev == server_socket_dev &&
+	    sb.st_ino == server_socket_ino)
+		unlink(socket_path);
+
+	exit(0);
 }
 
 /* Signal handler. */

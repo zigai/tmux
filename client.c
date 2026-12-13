@@ -54,10 +54,13 @@ static const char	*client_exitsession;
 static char		*client_exitmessage;
 static const char	*client_execshell;
 static const char	*client_execcmd;
+static const char		*client_reloadbin;
+static const char		*client_reloadsession;
 static int		 client_attached;
 static struct client_files client_files = RB_INITIALIZER(&client_files);
 
 static __dead void	 client_exec(const char *,const char *);
+static __dead void	 client_reload_exec(const char *, const char *);
 static int		 client_get_lock(char *);
 static int		 client_connect(struct event_base *, const char *,
 			     uint64_t);
@@ -407,6 +410,13 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		client_exec(client_execshell, client_execcmd);
 	}
 
+	/* Re-exec and reattach if the server is reloading in place. */
+	if (client_exittype == MSG_RELOAD) {
+		if (client_flags & CLIENT_CONTROLCONTROL)
+			tcsetattr(STDOUT_FILENO, TCSAFLUSH, &saved_tio);
+		client_reload_exec(client_reloadbin, client_reloadsession);
+	}
+
 	/* Print the exit message, if any, and exit. */
 	if (client_attached) {
 		if (client_exitreason != CLIENT_EXIT_NONE)
@@ -513,6 +523,41 @@ client_exec(const char *shell, const char *shellcmd)
 	fatal("execl failed");
 }
 
+/* Re-exec tmux client to reattach after a server hot-reload. */
+static __dead void
+client_reload_exec(const char *bin, const char *session)
+{
+	char	*argv[12];
+	int	 argc = 0;
+
+	log_debug("reload client %s session %s", bin, session);
+	proc_clear_signals(client_proc, 1);
+
+	setblocking(STDIN_FILENO, 1);
+	setblocking(STDOUT_FILENO, 1);
+	setblocking(STDERR_FILENO, 1);
+	closefrom(STDERR_FILENO + 1);
+
+	argv[argc++] = (char *)bin;
+	if (client_flags & CLIENT_UTF8)
+		argv[argc++] = (char *)"-u";
+	if (client_flags & CLIENT_CONTROLCONTROL)
+		argv[argc++] = (char *)"-CC";
+	else if (client_flags & CLIENT_CONTROL)
+		argv[argc++] = (char *)"-C";
+	argv[argc++] = (char *)"-S";
+	argv[argc++] = (char *)socket_path;
+	argv[argc++] = (char *)"attach-session";
+	if (client_flags & CLIENT_READONLY)
+		argv[argc++] = (char *)"-r";
+	argv[argc++] = (char *)"-t";
+	argv[argc++] = (char *)session;
+	argv[argc] = NULL;
+
+	execv(bin, argv);
+	fatal("execv failed");
+}
+
 /* Callback to handle signals in the client. */
 static void
 client_signal(int sig)
@@ -582,7 +627,7 @@ static void
 client_dispatch(struct imsg *imsg, __unused void *arg)
 {
 	if (imsg == NULL) {
-		if (!client_exitflag) {
+		if (!client_exitflag && client_exittype != MSG_RELOAD) {
 			client_exitreason = CLIENT_EXIT_LOST_SERVER;
 			client_exitval = 1;
 		}
@@ -689,6 +734,16 @@ client_dispatch_wait(struct imsg *imsg)
 	case MSG_DETACHKILL:
 		proc_send(client_peer, MSG_EXITING, -1, NULL, 0);
 		break;
+	case MSG_RELOAD:
+		if (datalen == 0 || data[datalen - 1] != '\0' ||
+		    strlen(data) + 1 == (size_t)datalen)
+			fatalx("bad MSG_RELOAD string");
+		client_reloadbin = xstrdup(data);
+		client_reloadsession = xstrdup(data + strlen(data) + 1);
+
+		client_exittype = imsg->hdr.type;
+		proc_send(client_peer, MSG_EXITING, -1, NULL, 0);
+		break;
 	case MSG_EXITED:
 		proc_exit(client_proc);
 		break;
@@ -762,6 +817,16 @@ client_dispatch_attached(struct imsg *imsg)
 			fatalx("bad MSG_EXEC string");
 		client_execcmd = xstrdup(data);
 		client_execshell = xstrdup(data + strlen(data) + 1);
+
+		client_exittype = imsg->hdr.type;
+		proc_send(client_peer, MSG_EXITING, -1, NULL, 0);
+		break;
+	case MSG_RELOAD:
+		if (datalen == 0 || data[datalen - 1] != '\0' ||
+		    strlen(data) + 1 == (size_t)datalen)
+			fatalx("bad MSG_RELOAD string");
+		client_reloadbin = xstrdup(data);
+		client_reloadsession = xstrdup(data + strlen(data) + 1);
 
 		client_exittype = imsg->hdr.type;
 		proc_send(client_peer, MSG_EXITING, -1, NULL, 0);

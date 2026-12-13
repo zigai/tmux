@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "server-reload.h"
 
 struct options	*global_options;	/* server options */
 struct options	*global_s_options;	/* session options */
@@ -436,8 +437,10 @@ main(int argc, char **argv)
 {
 	char					*path = NULL, *label = NULL;
 	char					*cause, **var;
-	const char				*s, *cwd;
+	const char				*s, *cwd, *errstr;
 	int					 opt, keys, fflag = 0;
+	int					 reload_fd = -1,
+						 reload_check = 0;
 	uint64_t				 flags = 0, feat = 0;
 	const struct options_table_entry	*oe;
 	u_int					 i;
@@ -463,7 +466,15 @@ main(int argc, char **argv)
 	if ((cwd = find_cwd()) != NULL)
 		environ_set(global_environ, "PWD", 0, "%s", cwd);
 	expand_paths(TMUX_CONF, &cfg_files, &cfg_nfiles, 1);
+	server_reload_set_binary(argv[0]);
 
+	if (argc >= 3 && (strcmp(argv[1], "--reload-check") == 0 ||
+	    strcmp(argv[1], "--reload-fd") == 0)) {
+		reload_check = (strcmp(argv[1], "--reload-check") == 0);
+		reload_fd = strtonum(argv[2], 0, INT_MAX, &errstr);
+		if (errstr != NULL)
+			errx(1, "invalid reload fd: %s", argv[2]);
+	} else {
 	while ((opt = getopt(argc, argv, "2c:CDdf:hlL:NqS:T:uUvV")) != -1) {
 		switch (opt) {
 		case '2':
@@ -529,10 +540,11 @@ main(int argc, char **argv)
 	}
 	argc -= optind;
 	argv += optind;
+	}
 
-	if (shell_command != NULL && argc != 0)
+	if (reload_fd == -1 && shell_command != NULL && argc != 0)
 		usage(1);
-	if ((flags & CLIENT_NOFORK) && argc != 0)
+	if (reload_fd == -1 && (flags & CLIENT_NOFORK) && argc != 0)
 		usage(1);
 
 	if ((ptm_fd = getptmfd()) == -1)
@@ -593,6 +605,13 @@ main(int argc, char **argv)
 			keys = MODEKEY_EMACS;
 		options_set_number(global_s_options, "status-keys", keys);
 		options_set_number(global_w_options, "mode-keys", keys);
+	}
+
+	if (reload_fd != -1) {
+		if (reload_check)
+			exit(server_reload_check(reload_fd));
+		server_start_reloaded(osdep_event_init(), reload_fd);
+		/* NOTREACHED */
 	}
 
 	/*

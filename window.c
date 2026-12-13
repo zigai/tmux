@@ -1810,6 +1810,22 @@ window_pane_error_callback(__unused struct bufferevent *bufev,
 }
 
 void
+window_get_next_ids(u_int *wid, u_int *pid)
+{
+	if (wid != NULL)
+		*wid = next_window_id;
+	if (pid != NULL)
+		*pid = next_window_pane_id;
+}
+
+void
+window_set_next_ids(u_int wid, u_int pid)
+{
+	next_window_id = wid;
+	next_window_pane_id = pid;
+}
+
+void
 window_pane_set_event(struct window_pane *wp)
 {
 	setblocking(wp->fd, 0);

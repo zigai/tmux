@@ -3723,6 +3723,9 @@ int	 server_start(struct tmuxproc *, uint64_t, struct event_base *, int,
 	     char *);
 void	 server_update_socket(void);
 void	 server_add_accept(int);
+void	 server_stop_accept(void);
+int	 server_reload_request(const char *, char **);
+void	 server_start_reloaded(struct event_base *, int);
 void printflike(1, 2) server_add_message(const char *, ...);
 int	 server_create_socket(uint64_t, char **);
 
@@ -3748,6 +3751,7 @@ void	 server_client_lost(struct client *);
 void	 server_client_suspend(struct client *);
 void	 server_client_detach(struct client *, enum msgtype);
 void	 server_client_exec(struct client *, const char *);
+void	 server_client_reload(struct client *, const char *);
 void	 server_client_loop(void);
 const char *server_client_get_cwd(struct client *, struct session *);
 void	 server_client_set_flags(struct client *, const char *);
@@ -4242,6 +4246,8 @@ struct window	*window_find_by_id(u_int);
 void		 window_update_activity(struct window *);
 struct window	*window_create(u_int, u_int, u_int, u_int);
 void		 window_pane_set_event(struct window_pane *);
+void		 window_get_next_ids(u_int *, u_int *);
+void		 window_set_next_ids(u_int, u_int);
 void		 window_pane_defer_draw(struct window_pane *);
 void		 window_pane_end_defer_draw(struct window_pane *);
 void		 window_pane_utmp_add(struct window_pane *);

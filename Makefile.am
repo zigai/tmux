@@ -130,6 +130,7 @@ dist_tmux_SOURCES = \
 	cmd-queue.c \
 	cmd-range.c \
 	cmd-refresh-client.c \
+	cmd-reload-server.c \
 	cmd-rename-session.c \
 	cmd-rename-window.c \
 	cmd-resize-pane.c \
@@ -215,6 +216,8 @@ dist_tmux_SOURCES = \
 	server-acl.c \
 	server-client.c \
 	server-fn.c \
+	server-reload.c \
+	server-reload.h \
 	server.c \
 	session.c \
 	sort.c \
