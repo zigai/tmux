@@ -1,4 +1,4 @@
-/* $OpenBSD: window-client.c,v 1.51 2026/10/14 12:33:46 nicm Exp $ */
+/* $OpenBSD: window-client.c,v 1.57 2026/12/08 12:46:09 nicm Exp $ */
 
 /*
  * Copyright (c) 2017 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -85,38 +85,39 @@ static const char *window_client_info_lines[] = {
 	WINDOW_CLIENT_FEATURE(clipboard) " "
 	WINDOW_CLIENT_FEATURE(cstyle) " "
 	WINDOW_CLIENT_FEATURE(dnd) " "
-	WINDOW_CLIENT_FEATURE(extkeys),
+	WINDOW_CLIENT_FEATURE(ecmasgr),
 	"              #[#{E:tree-mode-border-style},acs]x#[default] "
+	WINDOW_CLIENT_FEATURE(extkeys) " "
 	WINDOW_CLIENT_FEATURE(focus) " "
 	WINDOW_CLIENT_FEATURE(hyperlinks) " "
-	WINDOW_CLIENT_FEATURE(ignorefkeys) " "
-	WINDOW_CLIENT_FEATURE(imagescroll),
+	WINDOW_CLIENT_FEATURE(ignorefkeys),
 	"              #[#{E:tree-mode-border-style},acs]x#[default] "
+	WINDOW_CLIENT_FEATURE(imagescroll) " "
 	WINDOW_CLIENT_FEATURE(kittyclipboard) " "
 	WINDOW_CLIENT_FEATURE(kittycolours) " "
-	WINDOW_CLIENT_FEATURE(kittygraphics) " "
-	WINDOW_CLIENT_FEATURE(kittykeys),
+	WINDOW_CLIENT_FEATURE(kittygraphics),
 	"              #[#{E:tree-mode-border-style},acs]x#[default] "
+	WINDOW_CLIENT_FEATURE(kittykeys) " "
 	WINDOW_CLIENT_FEATURE(kittyshm) " "
 	WINDOW_CLIENT_FEATURE(margins) " "
-	WINDOW_CLIENT_FEATURE(mouse) " "
-	WINDOW_CLIENT_FEATURE(osc7),
+	WINDOW_CLIENT_FEATURE(mouse),
 	"              #[#{E:tree-mode-border-style},acs]x#[default] "
+	WINDOW_CLIENT_FEATURE(osc7) " "
 	WINDOW_CLIENT_FEATURE(osc777) " "
 	WINDOW_CLIENT_FEATURE(osc9) " "
-	WINDOW_CLIENT_FEATURE(osc99) " "
-	WINDOW_CLIENT_FEATURE(overline),
+	WINDOW_CLIENT_FEATURE(osc99),
 	"              #[#{E:tree-mode-border-style},acs]x#[default] "
-	WINDOW_CLIENT_FEATURE(pointershape) " "
+	WINDOW_CLIENT_FEATURE(overline) " "
+	WINDOW_CLIENT_FEATURE(pointer) " "
 	WINDOW_CLIENT_FEATURE(programstatus) " "
-	WINDOW_CLIENT_FEATURE(progressbar) " "
-	WINDOW_CLIENT_FEATURE(rectfill),
+	WINDOW_CLIENT_FEATURE(progressbar),
 	"              #[#{E:tree-mode-border-style},acs]x#[default] "
+	WINDOW_CLIENT_FEATURE(rectfill) " "
 	WINDOW_CLIENT_FEATURE(sixel) " "
 	WINDOW_CLIENT_FEATURE(strikethrough) " "
-	WINDOW_CLIENT_FEATURE(sync) " "
-	WINDOW_CLIENT_FEATURE(title),
+	WINDOW_CLIENT_FEATURE(sync),
 	"              #[#{E:tree-mode-border-style},acs]x#[default] "
+	WINDOW_CLIENT_FEATURE(title) " "
 	WINDOW_CLIENT_FEATURE(usstyle) " "
 	WINDOW_CLIENT_FEATURE(utf8),
 	"#[#{E:tree-mode-border-style},acs]qqqqqqqqqqqqqqn#{R:q,#{window_width}}#[default]",
@@ -257,6 +258,7 @@ window_client_build(void *modedata, struct sort_criteria *sort_crit,
 
 		l[i]->references++;
 	}
+	free(l);
 
 	for (i = 0; i < data->item_size; i++) {
 		item = data->item_list[i];
@@ -558,6 +560,7 @@ window_client_key(struct window_mode_entry *wme, struct client *c,
 	struct mode_tree_data		*mtd = data->data;
 	struct window_client_itemdata	*item;
 	int				 finished;
+	const char			*command = data->command;
 
 	finished = mode_tree_key(mtd, c, &key, m, NULL, NULL);
 	switch (key) {
@@ -584,7 +587,7 @@ window_client_key(struct window_mode_entry *wme, struct client *c,
 		break;
 	case '\r':
 		item = mode_tree_get_current(mtd);
-		mode_tree_run_command(c, NULL, data->command, item->ttyname);
+		mode_tree_run_command(c, NULL, command, item->ttyname, NULL);
 		finished = 1;
 		break;
 	}

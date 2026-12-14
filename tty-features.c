@@ -1,4 +1,4 @@
-/* $OpenBSD: tty-features.c,v 1.52 2026/10/20 07:04:58 nicm Exp $ */
+/* $OpenBSD: tty-features.c,v 1.61 2026/12/04 13:51:23 nicm Exp $ */
 
 /*
  * Copyright (c) 2020 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -173,6 +173,17 @@ static const struct tty_feature tty_feature_256 = {
 	TERM_256COLOURS
 };
 
+/* Terminal supports the separate resets from ECMA-48 third edition. */
+static const char *const tty_feature_ecmasgr_capabilities[] = {
+	"Esgr",
+	NULL
+};
+static const struct tty_feature tty_feature_ecmasgr = {
+	"ecmasgr",
+	tty_feature_ecmasgr_capabilities,
+	0
+};
+
 /* Terminal supports overline. */
 static const char *const tty_feature_overline_capabilities[] = {
 	"Smol=\\E[53m",
@@ -187,7 +198,7 @@ static const struct tty_feature tty_feature_overline = {
 /* Terminal supports underscore styles. */
 static const char *const tty_feature_usstyle_capabilities[] = {
 	"Smulx=\\E[4::%p1%dm",
-	"Setulc=\\E[58::2::%p1%{65536}%/%d::%p1%{256}%/%{255}%&%d::%p1%{255}%&%d%;m",
+	"Setulc=\\E[58::2::%p1%{65536}%/%d::%p1%{256}%/%{255}%&%d::%p1%{255}%&%dm",
 	"Setulc1=\\E[58::5::%p1%dm",
 	"ol=\\E[59m",
 	NULL
@@ -470,17 +481,6 @@ static const struct tty_feature tty_feature_progressbar = {
 	0
 };
 
-/* Terminal supports OSC 22 mouse pointer shapes. */
-static const char *const tty_feature_pointershape_capabilities[] = {
-	"Sptr=\\E]22;%p1%s\\E\\\\",
-	NULL
-};
-static const struct tty_feature tty_feature_pointershape = {
-	"pointershape",
-	tty_feature_pointershape_capabilities,
-	0
-};
-
 /* Terminal supports the Kitty drag and drop protocol. */
 static const char *const tty_feature_dnd_capabilities[] = {
 	"Dnd=\\E]72;%p1%s\\E\\\\",
@@ -489,6 +489,17 @@ static const char *const tty_feature_dnd_capabilities[] = {
 static const struct tty_feature tty_feature_dnd = {
 	"dnd",
 	tty_feature_dnd_capabilities,
+	0
+};
+
+/* Terminal supports setting the mouse pointer shape with OSC 22. */
+static const char *const tty_feature_pointer_capabilities[] = {
+	"Spt=\\E]22;%p1%s\\E\\\\",
+	NULL
+};
+static const struct tty_feature tty_feature_pointer = {
+	"pointer",
+	tty_feature_pointer_capabilities,
 	0
 };
 
@@ -506,11 +517,12 @@ static const struct tty_feature *const tty_features[] = {
 	&tty_feature_bpaste,
 	&tty_feature_ccolour,
 	&tty_feature_clipboard,
-	&tty_feature_hyperlinks,
 	&tty_feature_cstyle,
 	&tty_feature_dnd,
+	&tty_feature_ecmasgr,
 	&tty_feature_extkeys,
 	&tty_feature_focus,
+	&tty_feature_hyperlinks,
 	&tty_feature_ignorefkeys,
 	&tty_feature_imagescroll,
 	&tty_feature_kittyclipboard,
@@ -525,7 +537,7 @@ static const struct tty_feature *const tty_features[] = {
 	&tty_feature_osc9,
 	&tty_feature_osc99,
 	&tty_feature_overline,
-	&tty_feature_pointershape,
+	&tty_feature_pointer,
 	&tty_feature_programstatus,
 	&tty_feature_progressbar,
 	&tty_feature_rectfill,
@@ -685,6 +697,8 @@ tty_apply_features(struct tty_term *term)
 			}
 		}
 		term->flags |= (tf->flags & ~TERM_NOREPLACE);
+		if (tf == &tty_feature_rgb)
+			term->flags |= TERM_DIRECTRGB;
 		if (tf == &tty_feature_utf8)
 			c->flags |= CLIENT_UTF8;
 	}
@@ -704,7 +718,7 @@ tty_default_features(struct client *c, const char *name, u_int version)
 		const char	*features;
 	} table[] = {
 #define TTY_FEATURES_BASE_MODERN_XTERM \
-	"256,RGB,bpaste,clipboard,mouse,strikethrough,title"
+	"256,RGB,bpaste,clipboard,ecmasgr,mouse,strikethrough,title"
 		{ .name = "mintty",
 		  .features = TTY_FEATURES_BASE_MODERN_XTERM ","
 			      "appesc,"
@@ -721,49 +735,51 @@ tty_default_features(struct client *c, const char *name, u_int version)
 			      "cstyle,"
 			      "extkeys,"
 			      "focus,"
-			      "overline,"
-			      "usstyle,"
 			      "hyperlinks,"
+			      "kittycolours,"
 			      "osc777,"
 			      "osc9,"
 			      "osc99,"
-			      "pointershape,"
+			      "overline,"
+			      "pointer,"
 			      "progressbar,"
-			      "kittycolours"
+			      "usstyle"
 		},
 		{ .name = "rxvt-unicode",
 		  .features = "256,"
 			      "bpaste,"
 			      "ccolour,"
 			      "cstyle,"
+			      "ignorefkeys,"
 			      "mouse,"
-			      "title,"
-			      "ignorefkeys"
+			      "title"
 		},
 		{ .name = "iTerm2",
 		  .features = TTY_FEATURES_BASE_MODERN_XTERM ","
 			      "cstyle,"
 			      "extkeys,"
+			      "hyperlinks,"
 			      "margins,"
-			      "usstyle,"
-			      "sync,"
 			      "osc7,"
 			      "osc9,"
-			      "hyperlinks,"
-			      "progressbar"
+			      "pointer,"
+			      "progressbar,"
+			      "sync,"
+			      "usstyle"
 		},
 		{ .name = "foot",
 		  .features = TTY_FEATURES_BASE_MODERN_XTERM ","
 			      "ccolour,"
 			      "cstyle,"
 			      "extkeys,"
-			      "usstyle,"
-			      "sync,"
+			      "hyperlinks,"
 			      "osc7,"
 			      "osc777,"
 			      "osc9,"
 			      "osc99,"
-			      "hyperlinks"
+			      "pointer,"
+			      "sync,"
+			      "usstyle"
 		},
 		{ .name = "WezTerm",
 		  .features = TTY_FEATURES_BASE_MODERN_XTERM ","
@@ -786,19 +802,19 @@ tty_default_features(struct client *c, const char *name, u_int version)
 			      "cstyle,"
 			      "extkeys,"
 			      "focus,"
-			      "imagescroll,"
-			      "margins,"
-			      "overline,"
 			      "hyperlinks,"
+			      "imagescroll,"
+			      "kittygraphics,"
+			      "margins,"
 			      "osc7,"
 			      "osc777,"
 			      "osc9,"
-			      "sync,"
-			      "usstyle,"
+			      "overline,"
+			      "pointer,"
 			      "progressbar,"
-			      "pointershape,"
-			      "kittygraphics,"
-			      "kittykeys"
+			      "kittykeys,"
+			      "sync,"
+			      "usstyle"
 		},
 		{ .name = "ghostty",
 		  .version = 10400,
@@ -812,16 +828,17 @@ tty_default_features(struct client *c, const char *name, u_int version)
 			      "focus,"
 			      "hyperlinks,"
 			      "imagescroll,"
+			      "kittygraphics,"
 			      "osc7,"
-			      "pointershape,"
+			      "kittycolours,"
+			      "kittykeys,"
 			      "osc777,"
 			      "osc9,"
 			      "osc99,"
+			      "pointer,"
+			      "progressbar,"
 			      "sync,"
-			      "usstyle,"
-			      "kittycolours,"
-			      "kittygraphics,"
-			      "kittykeys"
+			      "usstyle"
 		},
 		{ .name = "kitty",
 		  .version = 2700,
@@ -832,12 +849,12 @@ tty_default_features(struct client *c, const char *name, u_int version)
 			      "ccolour,"
 			      "cstyle,"
 			      "focus,"
-			      "overline,"
 			      "hyperlinks,"
 			      "osc7,"
+			      "overline,"
+			      "progressbar,"
 			      "sync,"
-			      "usstyle,"
-			      "progressbar"
+			      "usstyle"
 		},
 		{ .name = "XTerm",
 		  /*
@@ -849,7 +866,8 @@ tty_default_features(struct client *c, const char *name, u_int version)
 			      "ccolour,"
 			      "cstyle,"
 			      "extkeys,"
-			      "focus"
+			      "focus,"
+			      "pointer"
 		},
 	};
 	u_int	i;

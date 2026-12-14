@@ -211,7 +211,7 @@ main(void)
 
 	/* Assert expected protocol elements are present for Client 1. */
 	if (strstr(out, "\033_Ga=t,f=32,") == NULL ||
-	    strstr(out, "o=z") != NULL) {
+	    strstr(out, "\033_Ga=t,f=32,o=z,") != NULL) {
 		fprintf(stderr, "FAIL: images not uploaded as RGBA pixels\n");
 		kill(child1, SIGKILL);
 		run_tmux("kill-server");

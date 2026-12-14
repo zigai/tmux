@@ -1,4 +1,4 @@
-/* $OpenBSD: screen-redraw.c,v 1.171 2026/10/21 07:38:05 nicm Exp $ */
+/* $OpenBSD: screen-redraw.c,v 1.177 2026/12/11 08:56:41 nicm Exp $ */
 
 /*
  * Copyright (c) 2026 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -205,6 +205,9 @@ struct redraw_scene {
 	struct window		*w;
 	struct redraw_line	*lines;
 
+	struct window_pane     **visible_panes;
+	u_int			 visible_npanes;
+
 	uint64_t		 generation;
 	u_int			 sx;
 	u_int			 sy;
@@ -245,19 +248,23 @@ static size_t			 redraw_ncells;
  */
 static u_int	redraw_status_generation;
 
+/* Scene build generation used to count each visible pane once per build. */
+static uint64_t	next_scene_generation;
+
 /* Context for building the scene. */
 struct redraw_build_ctx {
-	struct client				*c;
-	struct window				*w;
+	struct client			*c;
+	struct window			*w;
 
-	u_int					 ox;
-	u_int					 oy;
-	u_int					 sx;
-	u_int					 sy;
+	u_int				 ox;
+	u_int				 oy;
+	u_int				 sx;
+	u_int				 sy;
 
-	int					 ind;
+	int				 ind;
+	int				 border_type;
 
-	struct redraw_build_cell		*cells;
+	struct redraw_build_cell	*cells;
 };
 
 /* Context for redrawing. */
@@ -271,6 +278,8 @@ struct redraw_draw_ctx {
 	u_int			 side_left;
 	enum pane_lines		 pane_lines;
 	struct grid_cell	 default_gc;
+	u_int			 default_dim;
+	int			 border_type;
 
 	int			 flags;
 #define REDRAW_ISOLATES 0x1
@@ -334,9 +343,10 @@ redraw_set_context(struct client *c, struct redraw_build_ctx *bctx)
 	redraw_get_window_offset(c, &bctx->ox, &bctx->oy, &bctx->sx, &bctx->sy);
 
 	bctx->ind = options_get_number(w->options, "pane-border-indicators");
+	bctx->border_type = options_get_number(w->options, "pane-border-type");
 }
 
-/* Return a cell. */
+/* Get a cell. */
 static struct redraw_build_cell *
 redraw_get_build_cell(struct redraw_build_ctx *bctx, u_int x, u_int y)
 {
@@ -445,7 +455,7 @@ redraw_get_cell_type(int mask)
 	return (CELL_NONE);
 }
 
-/* Return if there are two panes for the border colour indicator. */
+/* Check if there are two panes for the border colour indicator. */
 static int
 redraw_check_two_pane_colours(struct window *w, enum layout_type *type)
 {
@@ -533,10 +543,7 @@ redraw_mark_pane_scrollbar(struct redraw_build_ctx *bctx,
 	}
 }
 
-/*
- * Return if span data belongs to pane, that is: is the cell adjacent to this
- * pane?
- */
+/* Check if the border cell is adjacent to the pane. */
 static int
 redraw_data_has_pane(struct redraw_span_data *data, struct window_pane *wp)
 {
@@ -735,6 +742,8 @@ redraw_mark_pane_borders(struct redraw_build_ctx *bctx, struct window_pane *wp,
 	if (floating && pane_lines == PANE_LINES_NONE)
 		return;
 	pane_status = window_pane_get_pane_status(wp);
+	if (bctx->border_type != PANE_BORDER_TYPE_JOINED)
+		pane_status = PANE_STATUS_OFF; /* both borders are drawn */
 
 	left = wp->xoff - 1;
 	right = wp->xoff + wp->sx;
@@ -933,7 +942,7 @@ redraw_mark_menu(struct redraw_build_ctx *bctx)
 	}
 }
 
-/* Return true if two adjacent build cells can be joined into one span. */
+/* Check if two adjacent build cells can be joined into one span. */
 static int
 redraw_compare_data(struct redraw_build_cell *a, struct redraw_build_cell *b)
 {
@@ -1022,26 +1031,53 @@ redraw_build_cells(struct redraw_build_ctx *bctx)
 	redraw_mark_menu(bctx);
 }
 
-/*
- * Build and return a redraw scene for a client. The caller owns the scene and
- * must free it with redraw_free_scene.
- */
+/* Check if client can display a window. */
+static int
+redraw_client_can_show(struct client *c)
+{
+	if (c->session == NULL || c->session->curw == NULL)
+		return (0);
+	if (c->flags & (CLIENT_UNATTACHEDFLAGS|CLIENT_CONTROL))
+		return (0);
+	if (~c->tty.flags & TTY_OPENED)
+		return (0);
+	return (1);
+}
+
+/* Record a pane as visible in this scene. */
+static void
+redraw_scene_add_visible(struct redraw_scene *scene, struct window_pane *wp,
+    uint64_t scene_generation)
+{
+	if (wp == NULL || (wp->flags & PANE_DESTROYED))
+		return;
+	if (wp->visible_scene_generation == scene_generation)
+		return;
+	wp->visible_scene_generation = scene_generation;
+
+	scene->visible_panes = xreallocarray(scene->visible_panes,
+	    scene->visible_npanes + 1, sizeof *scene->visible_panes);
+	scene->visible_panes[scene->visible_npanes++] = wp;
+	window_pane_add_ref(wp, __func__);
+	wp->visible_scenes++;
+}
+
+/* Build a client's scene. */
 static struct redraw_scene *
 redraw_make_scene(struct client *c)
 {
-	struct session			*s = c->session;
-	struct window			*w = s->curw->window;
+	struct window			*w = c->session->curw->window;
 	struct redraw_build_ctx		 bctx;
 	struct redraw_scene		*scene;
 	struct redraw_build_cell	*bc, *last;
 	struct redraw_line		*line;
 	struct redraw_span		*span;
+	struct redraw_span_data		*data;
 	enum redraw_span_type		 type;
 	u_int				 x, y, x0;
+	uint64_t			 g;
 
-	if (c->flags & CLIENT_SUSPENDED)
-		return (NULL);
-
+	g = ++next_scene_generation;
 	redraw_set_context(c, &bctx);
 
 	log_debug("%s: building @%u scene (%ux%u %u,%u; generation %llu)",
@@ -1079,12 +1115,16 @@ redraw_make_scene(struct client *c)
 				x++;
 			}
 			bc = redraw_get_build_cell(&bctx, x0, y);
-			type = bc->data.type;
+			data = &bc->data;
+			type = data->type;
+
+			if (type == REDRAW_SPAN_PANE)
+				redraw_scene_add_visible(scene, data->p.wp, g);
 
 			span = xcalloc(1, sizeof *span);
 			span->x = x0;
 			span->width = x - x0;
-			span->data = bc->data;
+			memcpy(&span->data, data, sizeof span->data);
 
 			TAILQ_INSERT_TAIL(&line->spans[type], span, entry);
 		}
@@ -1094,16 +1134,26 @@ redraw_make_scene(struct client *c)
 	return (scene);
 }
 
-/* Free a scene. */
+/* Free a client's scene. */
 void
-redraw_free_scene(struct redraw_scene *scene)
+redraw_free_scene(struct client *c)
 {
+	struct redraw_scene	*scene = c->redraw_scene;
+	struct window_pane	*wp;
 	struct redraw_spans	*spans;
 	struct redraw_span	*span, *span1;
-	u_int			 y, type;
+	u_int			 i, y, type;
 
 	if (scene == NULL)
 		return;
+	c->redraw_scene = NULL;
+
+	for (i = 0; i < scene->visible_npanes; i++) {
+		wp = scene->visible_panes[i];
+		wp->visible_scenes--;
+		window_pane_remove_ref(wp, __func__);
+	}
+	free(scene->visible_panes);
 
 	for (y = 0; y < scene->sy; y++) {
 		for (type = 0; type < REDRAW_SPAN_TYPES; type++) {
@@ -1136,6 +1186,7 @@ redraw_invalidate_scene(struct window *w)
 	static uint64_t	next_generation;
 
 	w->redraw_scene_generation = ++next_generation;
+	w->flags |= WINDOW_UPDATEPOINTER;
 }
 
 /* Free all pending damage for a window. */
@@ -1296,9 +1347,15 @@ static struct redraw_scene *
 redraw_get_scene(struct client *c)
 {
 	struct redraw_scene	*scene = c->redraw_scene;
-	struct window		*w = c->session->curw->window;
+	struct window		*w;
 	const char		*reason = NULL;
 	u_int			 ox, oy, sx, sy;
+
+	if (!redraw_client_can_show(c)) {
+		redraw_free_scene(c);
+		return (NULL);
+	}
+	w = c->session->curw->window;
 
 	redraw_get_window_offset(c, &ox, &oy, &sx, &sy);
 	if (scene == NULL)
@@ -1313,11 +1370,40 @@ redraw_get_scene(struct client *c)
 		reason = "size changed";
 	if (reason != NULL) {
 		log_debug("%s: @%u scene invalid: %s", c->name, w->id, reason);
-		redraw_free_scene(scene);
-		scene = redraw_make_scene(c);
-		c->redraw_scene = scene;
+		redraw_free_scene(c);
+		c->redraw_scene = redraw_make_scene(c);
 	}
-	return (scene);
+	return (c->redraw_scene);
+}
+
+/* Ensure a client's cached scene is up to date. */
+void
+redraw_check_scene(struct client *c)
+{
+	if (!redraw_client_can_show(c))
+		redraw_free_scene(c);
+	else if (~c->flags & CLIENT_REDRAWWINDOW)
+		redraw_get_scene(c);
+}
+
+/* Build any stale client scenes so pane visibility counts are current. */
+void
+redraw_update_scenes(void)
+{
+	struct client		*c;
+	struct redraw_scene	*scene;
+	struct window		*w;
+
+	TAILQ_FOREACH(c, &clients, entry) {
+		if (c->redraw_scene != NULL)
+			w = c->redraw_scene->w;
+		else
+			w = NULL;
+
+		scene = redraw_get_scene(c);
+		if (scene != NULL && w != NULL && w != scene->w)
+			server_redraw_client(c);
+	}
 }
 
 /* Draw a pane span. */
@@ -1356,12 +1442,14 @@ redraw_get_default_border_style(struct redraw_draw_ctx *dctx,
 	struct session		*s = c->session;
 	struct options		*oo = scene->w->options;
 	struct format_tree	*ft;
+	struct style		*sy;
 	struct grid_cell	*dgc = &dctx->default_gc;
 
 	if (~dctx->flags & REDRAW_DEFAULT_SET) {
 		ft = format_create_defaults(NULL, c, s, s->curw, NULL);
 		memcpy(dgc, &grid_default_cell, sizeof *dgc);
-		style_add(dgc, oo, "pane-border-style", ft);
+		sy = style_add(dgc, oo, "pane-border-style", ft);
+		dctx->default_dim = sy->dim;
 		format_free(ft);
 		dctx->pane_lines = options_get_number(oo, "pane-border-lines");
 		dctx->flags |= REDRAW_DEFAULT_SET;
@@ -1439,19 +1527,28 @@ redraw_draw_border_span(struct redraw_draw_ctx *dctx,
 	struct window		*w = scene->w;
 	struct window_pane	*wp = NULL;
 	struct grid_cell	 gc;
+	struct tty_style_ctx	 style_ctx = { 0 };
 	enum pane_lines		 pane_lines;
 	u_int			 i, cell_type;
-	int			 isolates = 0;
+	int			 isolates = 0, blank = 0;
+
+	style_ctx.defaults = &grid_default_cell;
 
 	if (span->data.type != REDRAW_SPAN_BORDER)
 		cell_type = CELL_NONE;
 	else {
 		wp = redraw_get_pane_for_border_style(dctx, span);
 		cell_type = span->data.b.cell_type;
+		/* separate-active only draws the active pane's border. */
+		if (dctx->border_type == PANE_BORDER_TYPE_SEPARATE_ACTIVE &&
+		    (dctx->active == NULL ||
+		    !redraw_data_has_pane(&span->data, dctx->active)))
+			blank = 1;
 	}
 
 	if (wp == NULL) {
 		redraw_get_default_border_style(dctx, &gc, &pane_lines);
+		style_ctx.dim = dctx->default_dim;
 		if (span->data.type == REDRAW_SPAN_OUTSIDE)
 			window_get_fill_cell(w, 0, &gc);
 		else if (span->data.type == REDRAW_SPAN_EMPTY)
@@ -1462,15 +1559,20 @@ redraw_draw_border_span(struct redraw_draw_ctx *dctx,
 			window_get_border_cell(NULL, pane_lines, cell_type, &gc);
 		}
 	} else {
-		window_pane_get_border_style(wp, c, &gc);
+		window_pane_get_border_style(wp, c, &gc, &style_ctx.dim);
 		window_pane_get_border_cell(wp, cell_type, &gc);
 	}
 
-	if (span->data.type == REDRAW_SPAN_BORDER &&
+	if (!blank &&
+	    span->data.type == REDRAW_SPAN_BORDER &&
 	    dctx->marked != NULL &&
 	    redraw_data_has_pane(&span->data, dctx->marked))
 		gc.attr ^= GRID_ATTR_REVERSE;
-	redraw_draw_border_arrow(dctx, span, &gc);
+	if (blank) {
+		gc.attr &= ~GRID_ATTR_CHARSET;
+		utf8_set(&gc.data, ' ');
+	} else
+		redraw_draw_border_arrow(dctx, span, &gc);
 
 	if (cell_type == CELL_UD && (dctx->flags & REDRAW_ISOLATES))
 		isolates = 1;
@@ -1478,7 +1580,7 @@ redraw_draw_border_span(struct redraw_draw_ctx *dctx,
 	if (isolates)
 		tty_puts(tty, REDRAW_END_ISOLATE);
 	for (i = 0; i < n; i++)
-		tty_cell(tty, &gc, NULL);
+		tty_cell(tty, &gc, &style_ctx);
 	if (isolates)
 		tty_puts(tty, REDRAW_START_ISOLATE);
 }
@@ -1493,13 +1595,18 @@ redraw_draw_status_span(struct redraw_draw_ctx *dctx,
 	struct tty		*tty = &c->tty;
 	struct window_pane	*wp = span->data.st.wp;
 	struct screen		*s = &wp->status_screen;
+	struct tty_style_ctx	 style_ctx = { 0 };
 	u_int			 px, sx = screen_size_x(s);
+
+	style_ctx.defaults = &grid_default_cell;
+	style_ctx.dim = wp->status_dim;
+	style_ctx.hyperlinks = s->hyperlinks;
 
 	px = span->data.st.offset + (x - dctx->side_left - span->x);
 	if (px < sx) {
 		if (n > sx - px)
 			n = sx - px;
-		tty_draw_line(tty, s, px, 0, n, x, y, NULL);
+		tty_draw_line(tty, s, px, 0, n, x, y, &style_ctx);
 	}
 }
 
@@ -1549,7 +1656,7 @@ redraw_draw_scrollbar_span(struct redraw_draw_ctx *dctx,
 	wp->sb_slider_y = slider_y;
 	wp->sb_slider_h = slider_h;
 
-	gc = sb_style->gc;
+	memcpy(&gc, &sb_style->gc, sizeof gc);
 	memcpy(&slgc, &gc, sizeof slgc);
 	slgc.fg = gc.bg;
 	slgc.bg = gc.fg;
@@ -1856,6 +1963,7 @@ redraw_set_draw_context(struct redraw_draw_ctx *dctx,
 	struct client	*c = scene->c;
 	struct session	*s = c->session;
 	struct options	*oo = s->options;
+	struct window	*w = s->curw->window;
 	struct tty	*tty = &c->tty;
 	u_int		 lines;
 
@@ -1864,7 +1972,8 @@ redraw_set_draw_context(struct redraw_draw_ctx *dctx,
 
 	if (server_is_marked(s, s->curw, marked_pane.wp))
 		dctx->marked = marked_pane.wp;
-	dctx->active = s->curw->window->active;
+	dctx->active = w->active;
+	dctx->border_type = options_get_number(w->options, "pane-border-type");
 
 	lines = status_line_size(c);
 	if (options_get_number(oo, "status-position") == 0)
@@ -1992,10 +2101,8 @@ redraw_draw(struct client *c, struct window_pane *wp, int flags)
 		}
 	}
 
-	if (log_get_level() != 0) {
-		log_debug("%s: starting @%u redraw (%s)", c->name, w->id,
-		    redraw_flags_to_string(flags));
-	}
+	log_debug("%s: starting @%u redraw (%s)", c->name, w->id,
+	    redraw_flags_to_string(flags));
 
 	scene = redraw_get_scene(c);
 	if (scene == NULL)
@@ -2039,14 +2146,14 @@ redraw_draw(struct client *c, struct window_pane *wp, int flags)
 		if (wp != NULL) {
 			if (wp->base.mode & MODE_SYNC)
 				screen_write_stop_sync(wp);
-			screen_write_sync_clear_dirty(wp);
+			screen_write_clear_pending(wp);
 		} else {
 			TAILQ_FOREACH(loop, &scene->w->panes, entry) {
 				if (!redraw_pane_is_drawn(loop))
 					continue;
 				if (loop->base.mode & MODE_SYNC)
 					screen_write_stop_sync(loop);
-				screen_write_sync_clear_dirty(loop);
+				screen_write_clear_pending(loop);
 			}
 		}
 	}

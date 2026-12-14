@@ -1,4 +1,4 @@
-/* $OpenBSD: tty.c,v 1.497 2026/10/26 10:14:59 nicm Exp $ */
+/* $OpenBSD: tty.c,v 1.516 2026/12/11 20:33:51 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -21,6 +21,7 @@
 
 #include <netinet/in.h>
 
+#include <ctype.h>
 #include <curses.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -37,9 +38,9 @@ static int	tty_log_fd = -1;
 
 static void	tty_start_timer_callback(int, short, void *);
 static void	tty_start_start_timer(struct tty *);
+static int	tty_block_maybe(struct tty *, int);
 static void	tty_clipboard_query_callback(int, short, void *);
 static void	tty_send_size_query(struct tty *, int);
-static void	tty_set_italics(struct tty *);
 static int	tty_try_colour(struct tty *, int, const char *);
 static void	tty_force_cursor_colour(struct tty *, int);
 static char	*tty_diff_colours(struct tty *, struct screen *);
@@ -78,10 +79,14 @@ static void	tty_draw_pane(struct tty *, const struct tty_ctx *, u_int);
 	((ctx)->xoff == 0 && (ctx)->sx >= (tty)->sx)
 
 #define TTY_BLOCK_INTERVAL (100000 /* 100 milliseconds */)
+#define TTY_BLOCK_GRACE (10000 /* 10 milliseconds */)
 #define TTY_BLOCK_START(tty) (1 + ((tty)->sx * (tty)->sy) * 8)
 #define TTY_BLOCK_STOP(tty) (1 + ((tty)->sx * (tty)->sy) / 8)
 
 #define TTY_REQUEST_LIMIT 30
+
+#define TTY_KITTY_GRAPHICS_QUERY \
+	"\033_Gi=31,s=1,v=1,a=q,t=d,f=24,o=z;eJxjYGAAAAADAAE=\033\\"
 
 static struct tty_style_ctx tty_default_style_ctx = {
 	&grid_default_cell, NULL, 0, NULL, NULL
@@ -150,11 +155,13 @@ tty_resize(struct tty *tty)
 		} else
 			ypixel = ws.ws_ypixel / sy;
 
+#ifdef ENABLE_IMAGES
 		if ((xpixel == 0 || ypixel == 0) &&
 		    (tty->flags & TTY_STARTED) &&
 		    !(tty->flags & (TTY_WINSZQUERY|TTY_WINSZPIXELS)) &&
 		    (tty->term->flags & TERM_VT100LIKE))
 			tty_send_size_query(tty, 0);
+#endif
 	} else {
 		sx = 80;
 		sy = 24;
@@ -217,6 +224,12 @@ tty_timer_callback(__unused int fd, __unused short events, void *data)
 	struct client	*c = tty->client;
 	struct timeval	 tv = { .tv_usec = TTY_BLOCK_INTERVAL };
 
+	if (tty->flags & TTY_GRACE) {
+		tty->flags &= ~TTY_GRACE;
+		tty_block_maybe(tty, 1);
+		return;
+	}
+
 	log_debug("%s: %zu discarded", c->name, tty->discarded);
 
 	c->flags |= CLIENT_ALLREDRAWFLAGS;
@@ -235,22 +248,34 @@ tty_timer_callback(__unused int fd, __unused short events, void *data)
 }
 
 static int
-tty_block_maybe(struct tty *tty)
+tty_block_maybe(struct tty *tty, int expired)
 {
 	struct client	*c = tty->client;
 	size_t		 size = EVBUFFER_LENGTH(tty->out);
 	struct timeval	 tv = { .tv_usec = TTY_BLOCK_INTERVAL };
+	struct timeval	 grace = { .tv_usec = TTY_BLOCK_GRACE };
 
 	if (size == 0)
 		tty->flags &= ~TTY_NOBLOCK;
-	else if (tty->flags & TTY_NOBLOCK)
+	if ((tty->flags & (TTY_NOBLOCK|TTY_NOBACKOFF)) ||
+	    size < TTY_BLOCK_START(tty) ||
+	    c->redraw > 0) {
+		if (tty->flags & TTY_GRACE) {
+			tty->flags &= ~TTY_GRACE;
+			evtimer_del(&tty->timer);
+		}
 		return (0);
-
-	if (size < TTY_BLOCK_START(tty))
-		return (0);
+	}
 
 	if (tty->flags & TTY_BLOCK)
 		return (1);
+	if (!expired) {
+		if (~tty->flags & TTY_GRACE) {
+			tty->flags |= TTY_GRACE;
+			evtimer_add(&tty->timer, &grace);
+		}
+		return (0);
+	}
 	tty->flags |= TTY_BLOCK;
 
 	log_debug("%s: can't keep up, %zu discarded", c->name, size);
@@ -283,7 +308,7 @@ tty_write_callback(__unused int fd, __unused short events, void *data)
 			c->redraw -= nwrite;
 		log_debug("%s: waiting for redraw, %zu bytes left", c->name,
 		    c->redraw);
-	} else if (tty_block_maybe(tty))
+	} else if (tty_block_maybe(tty, 0))
 		return;
 
 	if (EVBUFFER_LENGTH(tty->out) != 0)
@@ -307,7 +332,11 @@ tty_open(struct tty *tty, char **cause)
 	image_tty_update(tty);
 #endif
 
-	tty->flags &= ~(TTY_NOCURSOR|TTY_FREEZE|TTY_BLOCK|TTY_TIMER);
+	tty->flags &= ~(TTY_NOCURSOR|TTY_FREEZE|TTY_BLOCK|TTY_TIMER|TTY_GRACE);
+	if (options_get_number(global_options, "disable-backoff"))
+		tty->flags |= TTY_NOBACKOFF;
+	else
+		tty->flags &= ~TTY_NOBACKOFF;
 
 	event_set(&tty->event_in, c->fd, EV_PERSIST|EV_READ,
 	    tty_read_callback, tty);
@@ -399,11 +428,11 @@ tty_start_tty(struct tty *tty)
 	}
 	tty_putcode(tty, TTYC_SMKX);
 
-	if (tty_acs_needed(tty)) {
+	if (tty_acs_needed(tty))
 		log_debug("%s: using capabilities for ACS", c->name);
-		tty_putcode(tty, TTYC_ENACS);
-	} else
+	else
 		log_debug("%s: using UTF-8 for ACS", c->name);
+	tty_putcode(tty, TTYC_ENACS);
 
 	tty_putcode(tty, TTYC_CNORM);
 	if (tty_term_has(tty->term, TTYC_KMOUS)) {
@@ -429,7 +458,10 @@ tty_start_tty(struct tty *tty)
 	tty->mouse_drag_update = NULL;
 	tty->mouse_drag_release = NULL;
 	tty->flags &= ~TTY_MOUSEPOSITION;
-	tty->pointer_shape = 0;
+	tty->mouse_scrolling_flag = 0;
+	tty->mouse_slider_mpos = -1;
+	tty->mouse_last_pane = -1;
+	tty->mouse_last_modifiers = -1;
 
 	program_status_forward_client(c);
 }
@@ -438,7 +470,7 @@ void
 tty_send_requests(struct tty *tty)
 {
 	struct tty_term	*term = tty->term;
-	int		 flags = tty->flags;
+	u_int		 flags = tty->flags;
 
 	if (~flags & TTY_STARTED)
 		return;
@@ -454,33 +486,8 @@ tty_send_requests(struct tty *tty)
 		tty_puts(tty, "\033[?u");
 		tty->flags |= TTY_KKBQUERIED;
 	}
-	/*
-	 * Before primary DA, so that its reply means no drag and drop, program
-	 * status or Kitty graphics.
-	 */
 	if (~flags & TTY_HAVEDND)
 		tty_puts(tty, "\033]72;t=q\033\\");
-	if (~flags & TTY_HAVEPROGRAMSTATUS)
-		tty_puts(tty, "\033]7501;?\033\\");
-#ifdef ENABLE_IMAGES
-	if (tty_term_flag(term, TTYC_XT) && (~flags & TTY_HAVEKITTYGRAPHICS))
-		tty_puts(tty, "\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\");
-	else
-		tty->flags |= TTY_HAVEKITTYGRAPHICS;
-#else
-	tty->flags |= TTY_HAVEKITTYGRAPHICS;
-#endif
-#ifdef ENABLE_IMAGES
-	if (tty_term_flag(term, TTYC_XT) && (~flags & TTY_HAVEKITTYSHM))
-		kitty_shm_probe_send(tty);
-	else
-		tty->flags |= TTY_HAVEKITTYSHM;
-#endif
-#ifndef ENABLE_IMAGES
-	tty->flags |= TTY_HAVEKITTYSHM;
-#endif
-	if (~flags & TTY_HAVEDA)
-		tty_puts(tty, "\033[c");
 	if (~flags & TTY_HAVEDA2)
 		tty_puts(tty, "\033[>c");
 	if (~flags & TTY_HAVEXDA)
@@ -488,8 +495,27 @@ tty_send_requests(struct tty *tty)
 	if (~flags & TTY_HAVESYNC)
 		tty_puts(tty, "\033[?2026$p");
 
+#ifdef ENABLE_IMAGES
+	if (tty_term_flag(term, TTYC_XT) && (~flags & TTY_HAVEKITTYGRAPHICS))
+		tty_puts(tty, TTY_KITTY_GRAPHICS_QUERY);
+	else
+		tty->flags |= TTY_HAVEKITTYGRAPHICS;
+	if (tty_term_flag(term, TTYC_XT) && (~flags & TTY_HAVEKITTYSHM))
+		kitty_shm_probe_send(tty);
+	else
+		tty->flags |= TTY_HAVEKITTYSHM;
+#else
+	tty->flags |= (TTY_HAVEKITTYGRAPHICS|TTY_HAVEKITTYSHM);
+#endif
+
 	tty_puts(tty, "\033]10;?\033\\\033]11;?\033\\");
 	tty->flags |= (TTY_WAITBG|TTY_WAITFG);
+
+	/* Primary DA marks the end of the startup requests. */
+	if (~flags & TTY_HAVEPROGRAMSTATUS)
+		tty_puts(tty, "\033]7501;?\033\\");
+	if (~flags & TTY_HAVEDA)
+		tty_puts(tty, "\033[c");
 
 	tty->last_requests = time(NULL);
 }
@@ -559,17 +585,22 @@ tty_stop_tty(struct tty *tty)
 	struct client	*c = tty->client;
 	struct winsize	 ws;
 	char		*changes;
+	int		 reset_pointer;
 
 	if (!(tty->flags & TTY_STARTED))
 		return;
 	tty->flags &= ~TTY_STARTED;
+
+	reset_pointer = (tty->pointer != NULL);
+	free(tty->pointer);
+	tty->pointer = NULL;
 
 	evtimer_del(&tty->start_timer);
 	evtimer_del(&tty->clipboard_timer);
 	tty->flags &= ~(TTY_WINSZQUERY|TTY_WINSZPIXELS|TTY_WINSZAPPLY);
 
 	event_del(&tty->timer);
-	tty->flags &= ~TTY_BLOCK;
+	tty->flags &= ~(TTY_BLOCK|TTY_GRACE);
 
 	event_del(&tty->event_in);
 	event_del(&tty->event_out);
@@ -601,8 +632,6 @@ tty_stop_tty(struct tty *tty)
 	}
 	if (tty->ccolour != -1)
 		tty_raw(tty, tty_term_string(tty->term, TTYC_CR));
-	if (tty->pointer_shape != 0)
-		tty_raw(tty, tty_term_string_s(tty->term, TTYC_SPTR, ""));
 	if ((changes = tty_diff_colours(tty, NULL)) != NULL) {
 		tty_raw(tty, tty_term_string_s(tty->term, TTYC_KCOL, changes));
 		free(changes);
@@ -613,6 +642,8 @@ tty_stop_tty(struct tty *tty)
 		tty_raw(tty, "\033[?1000l\033[?1002l\033[?1003l");
 		tty_raw(tty, "\033[?1006l\033[?1005l");
 	}
+	if (reset_pointer)
+		tty_raw(tty, tty_term_string_s(tty->term, TTYC_SPT, ""));
 	if (tty_term_has(tty->term, TTYC_DSBP))
 		tty_raw(tty, tty_term_string(tty->term, TTYC_DSBP));
 	if ((tty->mode & MODE_PASTE_EVENTS) &&
@@ -651,6 +682,7 @@ tty_close(struct tty *tty)
 	if (event_initialized(&tty->key_timer))
 		evtimer_del(&tty->key_timer);
 	tty_stop_tty(tty);
+	tty->flags &= ~TTY_HAVEPROGRAMSTATUS;
 
 #ifdef ENABLE_IMAGES
 	kitty_shm_probe_free(tty);
@@ -813,9 +845,11 @@ tty_add(struct tty *tty, const char *buf, size_t len)
 
 	if (tty_log_fd != -1)
 		write(tty_log_fd, buf, len);
-	if ((tty->flags & TTY_STARTED) &&
-	    !event_pending(&tty->event_out, EV_WRITE, NULL))
-		event_add(&tty->event_out, NULL);
+	if (tty->flags & TTY_STARTED) {
+		if (!event_pending(&tty->event_out, EV_WRITE, NULL))
+			event_add(&tty->event_out, NULL);
+		tty_block_maybe(tty, 0);
+	}
 }
 
 void
@@ -882,21 +916,6 @@ tty_putn(struct tty *tty, const void *buf, size_t len, u_int width)
 		tty->cx += width;
 }
 
-static void
-tty_set_italics(struct tty *tty)
-{
-	const char	*s;
-
-	if (tty_term_has(tty->term, TTYC_SITM)) {
-		s = options_get_string(global_options, "default-terminal");
-		if (strcmp(s, "screen") != 0 && strncmp(s, "screen-", 7) != 0) {
-			tty_putcode(tty, TTYC_SITM);
-			return;
-		}
-	}
-	tty_putcode(tty, TTYC_SMSO);
-}
-
 void
 tty_set_title(struct tty *tty, const char *title)
 {
@@ -919,6 +938,34 @@ tty_set_path(struct tty *tty, const char *title)
 	tty_putcode(tty, TTYC_SWD);
 	tty_puts(tty, title);
 	tty_putcode(tty, TTYC_FSL);
+}
+
+void
+tty_set_pointer(struct tty *tty, const char *shape)
+{
+	const char	*cp;
+
+	if (!tty_term_has(tty->term, TTYC_SPT) || *shape == '\0')
+		return;
+	for (cp = shape; *cp != '\0'; cp++) {
+		if (!isalnum((u_char)*cp) && *cp != '-' && *cp != '_')
+			return;
+	}
+	if (tty->pointer != NULL && strcmp(tty->pointer, shape) == 0)
+		return;
+	free(tty->pointer);
+	tty->pointer = xstrdup(shape);
+	tty_putcode_s(tty, TTYC_SPT, shape);
+}
+
+void
+tty_reset_pointer(struct tty *tty)
+{
+	if (tty->pointer == NULL)
+		return;
+	tty_putcode_s(tty, TTYC_SPT, "");
+	free(tty->pointer);
+	tty->pointer = NULL;
 }
 
 static void
@@ -1114,7 +1161,7 @@ tty_update_mode(struct tty *tty, int mode, struct screen *s)
 		mode &= ~MODE_CURSOR_BLINKING;
 
 	changed = mode ^ tty->mode;
-	if (log_get_level() != 0 && changed != 0) {
+	if (changed != 0) {
 		log_debug("%s: current mode %s", c->name,
 		    screen_mode_to_string(tty->mode));
 		log_debug("%s: setting mode %s", c->name,
@@ -1136,10 +1183,11 @@ tty_update_mode(struct tty *tty, int mode, struct screen *s)
 			tty_puts(tty, "\033[?1000h\033[?1002h");
 		else if (mode & MODE_MOUSE_STANDARD)
 			tty_puts(tty, "\033[?1000h");
-
 		/* Some terminals reset the pointer shape with the mouse mode. */
-		if (tty->pointer_shape != 0)
-			tty->pointer_shape = -1;
+		if (tty->pointer != NULL && tty_term_has(term, TTYC_SPT)) {
+			free(tty->pointer);
+			tty->pointer = xstrdup("");
+		}
 	}
 	if ((changed & MODE_PASTE_EVENTS) &&
 	    (term->flags & TERM_KITTYCLIPBOARD)) {
@@ -1167,6 +1215,17 @@ void
 tty_repeat_space(struct tty *tty, u_int n)
 {
 	static char s[500];
+
+	switch (n) {
+	case 0:
+		return;
+	case 1:
+		tty_putc(tty, ' ');
+		return;
+	case 2:
+		tty_putn(tty, "  ", 2, 2);
+		return;
+	}
 
 	if (*s != ' ')
 		memset(s, ' ', sizeof s);
@@ -1430,9 +1489,9 @@ tty_clamp_line(struct tty *tty, const struct tty_ctx *ctx, u_int px, u_int py,
 }
 
 /* Clear a line. */
-static void
+void
 tty_clear_line(struct tty *tty, const struct grid_cell *defaults, u_int py,
-    u_int px, u_int nx, u_int bg)
+    u_int px, u_int nx, u_int bg, int wrapped)
 {
 	struct client		*c = tty->client;
 
@@ -1442,8 +1501,12 @@ tty_clear_line(struct tty *tty, const struct grid_cell *defaults, u_int py,
 	if (nx == 0)
 		return;
 
-	/* If genuine BCE is available, can try escape sequences. */
-	if (!tty_fake_bce(tty, defaults, bg)) {
+	/* Erase sequences preserve the background but discard other styles. */
+	if (!wrapped &&
+	    nx >= 10 &&
+	    tty->cell.attr == 0 &&
+	    tty->cell.link == 0 &&
+	    !tty_fake_bce(tty, defaults, bg)) {
 		/* Off the end of the line, use EL if available. */
 		if (px + nx >= tty->sx && tty_term_has(tty->term, TTYC_EL)) {
 			tty_cursor(tty, px, py);
@@ -1467,7 +1530,8 @@ tty_clear_line(struct tty *tty, const struct grid_cell *defaults, u_int py,
 	}
 
 	/* Couldn't use an escape sequence, use spaces. */
-	tty_cursor(tty, px, py);
+	if (px != 0 || !wrapped)
+		tty_cursor(tty, px, py);
 	tty_repeat_space(tty, nx);
 }
 
@@ -1482,7 +1546,7 @@ tty_clear_pane_line(struct tty *tty, const struct tty_ctx *ctx, u_int py,
 	log_debug("%s: %s, %u at %u,%u", __func__, c->name, nx, px, py);
 
 	if (tty_clamp_line(tty, ctx, px, py, nx, &l, &x, &rx, &ry))
-		tty_clear_line(tty, &ctx->defaults, ry, x, rx, bg);
+		tty_clear_line(tty, &ctx->defaults, ry, x, rx, bg, 0);
 }
 
 /* Clamp area position to visible part of pane. */
@@ -1621,7 +1685,7 @@ tty_clear_area(struct tty *tty, const struct tty_ctx *ctx, u_int py,
 
 	/* Couldn't use an escape sequence, loop over the lines. */
 	for (yy = py; yy < py + ny; yy++)
-		tty_clear_line(tty, defaults, yy, px, nx, bg);
+		tty_clear_line(tty, defaults, yy, px, nx, bg, 0);
 }
 
 /* Clear an area in a pane. */
@@ -1684,7 +1748,7 @@ tty_check_codeset(struct tty *tty, const struct grid_cell *gc)
 
 	/* See if this can be mapped to an ACS character. */
 	c = tty_acs_reverse_get(tty, gc->data.data, gc->data.size);
-	if (c != -1) {
+	if (c != -1 && gc->data.width == 1) {
 		utf8_set(&new.data, c);
 		new.attr |= GRID_ATTR_CHARSET;
 		return (&new);
@@ -2161,7 +2225,7 @@ tty_cmd_cell(struct tty *tty, const struct tty_ctx *ctx)
 
 	tty_margin_off(tty);
 	if (ctx->flags & TTY_CTX_CELL_INVALIDATE)
-		tty_invalidate(tty);
+		tty->cx = tty->cy = UINT_MAX;
 	tty_cursor_pane_unless_wrap(tty, ctx, ctx->ocx, ctx->ocy);
 
 #ifdef ENABLE_IMAGES
@@ -2171,7 +2235,7 @@ tty_cmd_cell(struct tty *tty, const struct tty_ctx *ctx)
 	tty_cell(tty, gcp, &ctx->style_ctx);
 
 	if (ctx->flags & TTY_CTX_CELL_INVALIDATE)
-		tty_invalidate(tty);
+		tty->cx = tty->cy = UINT_MAX;
 }
 
 void
@@ -2661,13 +2725,59 @@ tty_check_ncv(struct tty *tty, struct grid_cell *gc)
 		gc->attr &= ~GRID_ATTR_ITALICS;
 }
 
+/* Append an SGR parameter. */
+static char *
+tty_attributes_append(char *s, u_int n)
+{
+	*s++ = '0' + n / 10;
+	*s++ = '0' + n % 10;
+	*s++ = ';';
+	return (s);
+}
+
+/* Turn off attributes with an SGR sequence. */
+static void
+tty_attributes_off(struct tty *tty, u_int removed)
+{
+	char	buf[32], *s = buf;
+
+	*s++ = '\033';
+	*s++ = '[';
+
+	if (removed & (GRID_ATTR_BRIGHT|GRID_ATTR_DIM)) {
+		s = tty_attributes_append(s, 22);
+		removed |= GRID_ATTR_BRIGHT|GRID_ATTR_DIM;
+	}
+	if (removed & GRID_ATTR_ALL_UNDERSCORE) {
+		s = tty_attributes_append(s, 24);
+		removed |= GRID_ATTR_ALL_UNDERSCORE;
+	}
+
+	if (removed & GRID_ATTR_ITALICS)
+		s = tty_attributes_append(s, 23);
+	if (removed & GRID_ATTR_BLINK)
+		s = tty_attributes_append(s, 25);
+	if (removed & GRID_ATTR_REVERSE)
+		s = tty_attributes_append(s, 27);
+	if (removed & GRID_ATTR_HIDDEN)
+		s = tty_attributes_append(s, 28);
+	if (removed & GRID_ATTR_STRIKETHROUGH)
+		s = tty_attributes_append(s, 29);
+
+	s[-1] = 'm';
+	tty_add(tty, buf, s - buf);
+	tty->cell.attr &= ~removed;
+}
+
 void
 tty_attributes(struct tty *tty, const struct grid_cell *gc,
     const struct tty_style_ctx *style_ctx)
 {
+	struct tty_term		*term = tty->term;
 	struct grid_cell	*tc = &tty->cell, gc2;
 	struct colour_palette	*palette;
-	int			 changed;
+	int			 c, changed, reset = term->separate_reset;
+	u_int			 removed;
 
 	/* Use default style if not given. */
 	if (style_ctx == NULL)
@@ -2682,7 +2792,16 @@ tty_attributes(struct tty *tty, const struct grid_cell *gc,
 		if (gc2.bg == 8)
 			gc2.bg = style_ctx->defaults->bg;
 		if (palette != NULL) {
-			changed = colour_palette_get(palette, gc2.fg);
+			/*
+			 * If bold uses bright colours, look up the bright
+			 * foreground before applying the palette and dimming.
+			 */
+			c = gc2.fg;
+			if (c < 8 &&
+			    gc2.attr & GRID_ATTR_BRIGHT &&
+			    !tty_term_has(tty->term, TTYC_NOBR))
+				c += 90;
+			changed = colour_palette_get(palette, c);
 			if (changed != -1)
 				gc2.fg = changed;
 			changed = colour_palette_get(palette, gc2.bg);
@@ -2741,18 +2860,26 @@ tty_attributes(struct tty *tty, const struct grid_cell *gc,
 	tty_check_us(tty, palette, &gc2);
 	tty_check_ncv(tty, &gc2);
 
-	/*
-	 * If any bits are being cleared or the underline colour is now default,
-	 * reset everything.
-	 */
-	if ((tc->attr & ~gc2.attr) || (tc->us != gc2.us && gc2.us == 0))
+	/* Use a full reset if required or to replace SGR 39 and 22. */
+	removed = tc->attr & ~gc2.attr;
+	if ((removed & ~reset) || (tc->us != gc2.us && gc2.us == 0))
+		tty_reset(tty);
+	else if ((removed & (GRID_ATTR_BRIGHT|GRID_ATTR_DIM)) &&
+	    !COLOUR_DEFAULT(tc->fg) &&
+	    COLOUR_DEFAULT(gc2.fg) &&
+	    COLOUR_DEFAULT(gc2.bg) &&
+	    COLOUR_DEFAULT(gc2.us) &&
+	    gc2.attr == 0 &&
+	    tc->link == 0)
 		tty_reset(tty);
 
-	/*
-	 * Set the colours. This may call tty_reset() (so it comes next) and
-	 * may add to (NOT remove) the desired attributes.
-	 */
+	/* Set the colours, which may also reset the attributes. */
 	tty_colours(tty, &gc2);
+
+	/* Clear any remaining attributes that are no longer needed. */
+	removed &= tc->attr;
+	if (removed != 0)
+		tty_attributes_off(tty, removed);
 
 	/* Filter out attribute bits already set. */
 	changed = gc2.attr & ~tc->attr;
@@ -2764,7 +2891,7 @@ tty_attributes(struct tty *tty, const struct grid_cell *gc,
 	if (changed & GRID_ATTR_DIM)
 		tty_putcode(tty, TTYC_DIM);
 	if (changed & GRID_ATTR_ITALICS)
-		tty_set_italics(tty);
+		tty_putcode(tty, term->italics);
 	if (changed & GRID_ATTR_ALL_UNDERSCORE) {
 		if (changed & GRID_ATTR_UNDERSCORE)
 			tty_putcode(tty, TTYC_SMUL);
@@ -2791,7 +2918,9 @@ tty_attributes(struct tty *tty, const struct grid_cell *gc,
 		tty_putcode(tty, TTYC_SMXX);
 	if (changed & GRID_ATTR_OVERLINE)
 		tty_putcode(tty, TTYC_SMOL);
-	if ((changed & GRID_ATTR_CHARSET) && tty_acs_needed(tty))
+	if ((changed & GRID_ATTR_CHARSET) &&
+	    tty_acs_needed(tty) &&
+	    tty_term_has(term, TTYC_ACSC))
 		tty_putcode(tty, TTYC_SMACS);
 
 	/* Set hyperlink if any. */
@@ -2997,7 +3126,7 @@ tty_check_bg(struct tty *tty, struct colour_palette *palette,
 }
 
 static void
-tty_check_us(__unused struct tty *tty, struct colour_palette *palette,
+tty_check_us(struct tty *tty, struct colour_palette *palette,
     struct grid_cell *gc)
 {
 	int	c;
@@ -3113,7 +3242,7 @@ tty_colours_us(struct tty *tty, const struct grid_cell *gc)
 		if ((~c & COLOUR_FLAG_256) && (c >= 90 && c <= 97))
 			c -= 82;
 		tty_putcode_i(tty, TTYC_SETULC1, c & ~COLOUR_FLAG_256);
-		return;
+		goto save;
 	}
 
 	/*
@@ -3268,19 +3397,4 @@ tty_set_progress_bar(struct tty *tty, struct progress_bar *pb)
 {
 	if (tty_term_has(tty->term, TTYC_SPB))
 		tty_putcode_ii(tty, TTYC_SPB, pb->state, pb->progress);
-}
-
-void
-tty_set_pointer_shape(struct tty *tty, u_int shape)
-{
-	const char	*name;
-
-	if ((int)shape == tty->pointer_shape)
-		return;
-	if (!tty_term_has(tty->term, TTYC_SPTR))
-		return;
-	if ((name = pointer_shape_name(shape)) == NULL)
-		name = "";
-	tty_putcode_s(tty, TTYC_SPTR, name);
-	tty->pointer_shape = shape;
 }

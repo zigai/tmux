@@ -1,4 +1,4 @@
-/* $OpenBSD: control.c,v 1.69 2026/10/23 06:45:15 nicm Exp $ */
+/* $OpenBSD: control.c,v 1.71 2026/12/08 12:46:09 nicm Exp $ */
 
 /*
  * Copyright (c) 2012 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -665,6 +665,7 @@ control_write_output(struct client *c, struct window_pane *wp)
 
 ignore:
 	log_debug("%s: %s: ignoring pane %%%u", __func__, c->name, wp->id);
+	control_discard_pane(c, cp);
 	window_pane_update_used_data(wp, &cp->offset, SIZE_MAX);
 	window_pane_update_used_data(wp, &cp->queued, SIZE_MAX);
 }
@@ -703,7 +704,7 @@ control_read_callback(__unused struct bufferevent *bufev, void *data)
 	struct evbuffer		*buffer = cs->read_event->input;
 	char			*line, *error;
 	struct cmdq_state	*state;
-	enum cmd_parse_status	 status;
+	struct cmdq_item	*item;
 
 	for (;;) {
 		line = evbuffer_readln(buffer, NULL, EVBUFFER_EOL_LF);
@@ -717,8 +718,8 @@ control_read_callback(__unused struct bufferevent *bufev, void *data)
 		}
 
 		state = cmdq_new_state(NULL, NULL, CMDQ_STATE_CONTROL);
-		status = cmd_parse_and_append(line, NULL, c, state, &error);
-		if (status == CMD_PARSE_ERROR)
+		item = cmd_parse_and_append(line, NULL, c, state, &error);
+		if (item == NULL)
 			cmdq_append(c, cmdq_get_callback(control_error, error));
 		cmdq_free_state(state);
 

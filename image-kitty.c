@@ -27,9 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#ifdef HAVE_LIBZ
 #include <zlib.h>
-#endif
 
 #include "tmux.h"
 
@@ -1341,9 +1339,7 @@ kitty_send_source(struct tty *tty, u_int id, const u_char *pixels, u_int w,
 	u_char		*zbuf = NULL;
 	size_t		 offset, size, total, send_total;
 	int		 elen;
-#ifdef HAVE_LIBZ
 	uLongf		 zlen;
-#endif
 
 	if ((uint64_t)w * h > SIZE_MAX / 4)
 		return (0);
@@ -1352,7 +1348,6 @@ kitty_send_source(struct tty *tty, u_int id, const u_char *pixels, u_int w,
 	if (kitty_send_shm(tty, 't', 32, w, h, id, "", pixels, total))
 		return (1);
 
-#ifdef HAVE_LIBZ
 	zlen = compressBound(total);
 	zbuf = xmalloc(zlen);
 	if (compress2(zbuf, &zlen, pixels, total, Z_BEST_SPEED) == Z_OK &&
@@ -1364,7 +1359,6 @@ kitty_send_source(struct tty *tty, u_int id, const u_char *pixels, u_int w,
 		free(zbuf);
 		zbuf = NULL;
 	}
-#endif
 
 	tty->flags |= TTY_NOBLOCK;
 	for (offset = 0; offset < send_total; offset += size) {
@@ -3417,7 +3411,6 @@ out:
 }
 
 /* Decompress image data. */
-#ifdef HAVE_LIBZ
 static int
 kitty_inflate(struct kitty_data *kd)
 {
@@ -3475,13 +3468,6 @@ fail:
 	free(out);
 	return (-1);
 }
-#else
-static int
-kitty_inflate(__unused struct kitty_data *kd)
-{
-	return (-1);
-}
-#endif
 
 /* Get the RGB colour used for a palette index in indexed image data. */
 static int

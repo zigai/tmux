@@ -813,7 +813,7 @@ rld_write_grid(struct rld_buf *dst, uint16_t tag, struct grid *gd)
 	for (py = 0; py < total; py++) {
 		gl = &gd->linedata[py];
 		lflags = gl->flags & ~(GRID_LINE_EXTENDED|GRID_LINE_HYPERLINK|
-		    GRID_LINE_PLACEHOLDER);
+		    GRID_LINE_PLACEHOLDER|GRID_LINE_NEEDS_COMPACT);
 		rld_put_u16(&lines, lflags);
 		rld_put_u32(&lines, gl->time);
 		rld_put_u16(&lines, gl->osc133_data.prompt_col);

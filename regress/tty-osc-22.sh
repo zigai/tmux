@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# A client with the pointershape feature is sent the OSC 22 pointer shape of
+# A client with the pointer feature is sent the OSC 22 pointer shape of
 # the pane under the mouse, or of the active pane before any mouse event.
 # Each inner client runs in an outer pane whose output is captured.
 
@@ -71,7 +71,7 @@ move()
 
 $INNER new-session -d -s a -x80 -y24 'stty raw -echo; exec cat' || exit 1
 $INNER set-option -g mouse on || exit 1
-$INNER set-option -s terminal-features 'screen:pointershape@' || exit 1
+$INNER set-option -s terminal-features 'screen:pointer@' || exit 1
 $INNER split-window -h -t =a: 'stty raw -echo; exec cat' || exit 1
 $INNER new-session -d -s b -x80 -y24 'stty raw -echo; exec cat' || exit 1
 left=$($INNER display-message -p -t =a:.0 '#{pane_id}')

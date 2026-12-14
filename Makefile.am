@@ -30,6 +30,13 @@ AM_CFLAGS += -O2
 else
 AM_CFLAGS += -O0
 endif
+if IS_LTO_AUTO
+AM_CFLAGS += -flto=auto
+else
+if IS_LTO
+AM_CFLAGS += -flto
+endif
+endif
 if IS_DEBUG
 AM_CFLAGS += -g3 -ggdb
 AM_CFLAGS += -Wno-long-long -Wall -W -Wformat=2 -Wno-use-after-free
@@ -291,7 +298,11 @@ check_PROGRAMS = \
 	fuzz/format-fuzzer \
 	fuzz/style-fuzzer \
 	fuzz/layout-fuzzer \
-	fuzz/json-fuzzer
+	fuzz/json-fuzzer \
+	fuzz/imsg-frame-fuzzer \
+	fuzz/modes-tree-fuzzer \
+	fuzz/session-cmds-fuzzer \
+	fuzz/copy-mode-fuzzer
 fuzz_input_fuzzer_LDFLAGS = $(FUZZING_LIBS)
 fuzz_input_fuzzer_LDADD = $(LDADD) $(tmux_OBJECTS)
 fuzz_cmd_parse_fuzzer_LDFLAGS = $(FUZZING_LIBS)
@@ -304,6 +315,14 @@ fuzz_layout_fuzzer_LDFLAGS = $(FUZZING_LIBS)
 fuzz_layout_fuzzer_LDADD = $(LDADD) $(tmux_OBJECTS)
 fuzz_json_fuzzer_LDFLAGS = $(FUZZING_LIBS)
 fuzz_json_fuzzer_LDADD = $(LDADD) $(tmux_OBJECTS)
+fuzz_imsg_frame_fuzzer_LDFLAGS = $(FUZZING_LIBS)
+fuzz_imsg_frame_fuzzer_LDADD = $(LDADD) $(tmux_OBJECTS)
+fuzz_modes_tree_fuzzer_LDFLAGS = $(FUZZING_LIBS)
+fuzz_modes_tree_fuzzer_LDADD = $(LDADD) $(tmux_OBJECTS)
+fuzz_session_cmds_fuzzer_LDFLAGS = $(FUZZING_LIBS)
+fuzz_session_cmds_fuzzer_LDADD = $(LDADD) $(tmux_OBJECTS)
+fuzz_copy_mode_fuzzer_LDFLAGS = $(FUZZING_LIBS)
+fuzz_copy_mode_fuzzer_LDADD = $(LDADD) $(tmux_OBJECTS)
 endif
 
 # Install tmux.1 in the right format.

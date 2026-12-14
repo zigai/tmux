@@ -1,4 +1,4 @@
-/* $OpenBSD: tty-keys.c,v 1.222 2026/10/26 10:14:59 nicm Exp $ */
+/* $OpenBSD: tty-keys.c,v 1.230 2026/12/07 10:42:31 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -51,6 +51,8 @@ struct tty_key_parse {
 	int			 flags;
 #define TTY_KEY_PARSE_NO_META 0x1
 };
+
+#define TTY_PROGRAM_STATUS_REPLY_LIMIT 4096
 
 static void	tty_keys_add1(struct tty_key **, const char *, key_code);
 static void	tty_keys_add(struct tty *, const char *, key_code);
@@ -593,7 +595,7 @@ tty_keys_build(struct tty *tty)
 	if (o != NULL) {
 		for (i = 0; i <= KEYC_NUSER; i++) {
 			ov = options_array_getv(o, "%u", i);
-			if (ov != NULL)
+			if (ov != NULL && *ov->string != '\0')
 				tty_keys_add(tty, ov->string, KEYC_USER + i);
 		}
 	}
@@ -809,13 +811,19 @@ tty_keys_next1(struct tty *tty, const char *buf, size_t len,
 static void
 tty_keys_apply(struct tty *tty, const char *buf, struct tty_key_parse *kp)
 {
-	size_t	size;
-	u_int	i;
+	struct mouse_event	*m = &kp->m;
+	size_t			 size;
+	u_int			 i, b;
 
 	if (kp->key == KEYC_MOUSE) {
-		tty->mouse_last_x = kp->m.x;
-		tty->mouse_last_y = kp->m.y;
-		tty->mouse_last_b = kp->m.b;
+		tty->mouse_last_x = m->x;
+		tty->mouse_last_y = m->y;
+		tty->mouse_last_b = m->b;
+		if (m->sgr_type != ' ')
+			b = m->sgr_b;
+		else
+			b = m->b;
+		tty->mouse_last_modifiers = b & MOUSE_MASK_MODIFIERS;
 		tty->flags |= TTY_MOUSEPOSITION;
 		return;
 	}
@@ -1188,10 +1196,8 @@ tty_keys_extended_key(struct tty *tty, const char *buf, size_t len,
 	    (nkey & KEYC_MASK_MODIFIERS) == KEYC_SHIFT)
 		nkey &= ~KEYC_SHIFT;
 
-	if (log_get_level() != 0) {
-		log_debug("%s: extended key %.*s is %llx (%s)", c->name,
-		    (int)*size, buf, nkey, key_string_lookup_key(nkey, 1));
-	}
+	log_debug("%s: extended key %.*s is %llx (%s)", c->name, (int)*size,
+	    buf, nkey, key_string_lookup_key(nkey, 1));
 
 	*key = nkey;
 	return (0);
@@ -1347,8 +1353,8 @@ tty_keys_clipboard(struct tty *tty, const char *buf, size_t len, size_t *size,
 {
 	struct client				*c = tty->client;
 	size_t					 end, terminator = 0, needed;
-	char					*copy, *out, clip = 0;
-	int					 outlen;
+	char					*copy, *out = NULL, clip = 0;
+	int					 outlen = 0;
 	struct input_request_clipboard_data	 cd;
 
 	*size = 0;
@@ -1411,8 +1417,10 @@ tty_keys_clipboard(struct tty *tty, const char *buf, size_t len, size_t *size,
 		buf++;
 		end--;
 	}
-	if (end == 0 || end == 1)
+	if (end == 0)
 		return (0);
+	if (end == 1)
+		goto reply;
 	buf++;
 	end--;
 
@@ -1423,19 +1431,14 @@ tty_keys_clipboard(struct tty *tty, const char *buf, size_t len, size_t *size,
 
 	/* Convert from base64. */
 	needed = ((end + 3) / 4) * 3;
-	if (needed == 0) {
-		free(copy);
-		return (0);
-	}
 	out = xmalloc(needed);
-	if ((outlen = b64_pton(copy, out, needed)) == -1) {
-		free(out);
-		free(copy);
-		return (0);
-	}
+	outlen = b64_pton(copy, out, needed);
 	free(copy);
+	if (outlen == -1)
+		goto out;
 	log_debug("%s: %.*s", __func__, outlen, out);
 
+reply:
 	/* Set reply if any. */
 	cd.buf = out;
 	cd.len = outlen;
@@ -1450,6 +1453,7 @@ tty_keys_clipboard(struct tty *tty, const char *buf, size_t len, size_t *size,
 		tty->flags &= ~TTY_OSC52QUERY;
 	}
 
+out:
 	free(out);
 	return (0);
 }
@@ -1656,16 +1660,13 @@ tty_keys_device_attributes(struct tty *tty, const char *buf, size_t len,
 	log_debug("%s: received primary DA %.*s", c->name, (int)*size, buf);
 
 	/*
-	 * Keyboard and program status queries sent before this are answered
-	 * by now, if at all.
+	 * Primary DA is sent last; any earlier queries that did not reply
+	 * before this one are not supported by the terminal.
 	 */
-	tty->flags |= (TTY_HAVEKKB|TTY_HAVEPROGRAMSTATUS);
+	tty->flags |= TTY_ALL_REQUEST_FLAGS;
+	tty->flags &= ~(TTY_WAITBG|TTY_WAITFG);
 	tty_update_features(tty);
-	tty->flags |= TTY_HAVEDA;
 	tty_query_kitty_keys(tty);
-
-	/* Any drag and drop or graphics query reply came before this one. */
-	tty->flags |= (TTY_HAVEDND|TTY_HAVEKITTYGRAPHICS|TTY_HAVEKITTYSHM);
 #ifdef ENABLE_IMAGES
 	kitty_shm_probe_free(tty);
 #endif
