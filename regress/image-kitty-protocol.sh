@@ -23,12 +23,14 @@ import tempfile
 import time
 import zlib
 
+from image_test import managed_server
+
 tmux = [os.environ['TEST_TMUX'], '-u', '-Limage-protocol' + str(os.getpid()),
         '-f/dev/null']
 
 # Run a command on the test server.
 def run(*args):
-    return subprocess.check_output(tmux + list(args), text=True).strip()
+    return subprocess.check_output(tmux + ['-N'] + list(args), text=True).strip()
 
 # Build a Kitty graphics APC sequence.
 def graphics(control, payload=''):
@@ -98,8 +100,9 @@ with tempfile.TemporaryDirectory(prefix='tmux-kitty-protocol-') as tmp:
     helper = directory / 'read-reply.py'
     helper.write_text(reader)
     origin = '\033]2;kitty-test\007\033[3;6H'
-    try:
+    with managed_server(tmux):
         run('new-session', '-d', '-x', '40', '-y', '12')
+        run('set', '-g', 'exit-empty', 'on')
         if run('display-message', '-p', '#{image_support}') == '0':
             raise SystemExit(101)
         run('set', '-g', 'status', 'off')
@@ -564,7 +567,4 @@ with tempfile.TemporaryDirectory(prefix='tmux-kitty-protocol-') as tmp:
               graphics('i=7', 'EINVAL: decompression failed'))
         check('decoder-controls-reset', graphics(sized + ',q=2', payload) +
               graphics('a=T,i=7,s=1,v=1', pixel), ok, cursor='6,2')
-    finally:
-        subprocess.run(tmux + ['kill-server'], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
 PY

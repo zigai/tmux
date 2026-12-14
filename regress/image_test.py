@@ -1,8 +1,10 @@
 """Helpers for image tests using an attached client on a PTY."""
 
+import atexit
 import base64
 import contextlib
 import colorsys
+import ctypes
 import errno
 import fcntl
 import itertools
@@ -16,6 +18,164 @@ import sys
 import termios
 import time
 import zlib
+
+_PR_SET_PDEATHSIG = 1
+_LIBC = ctypes.CDLL(None, use_errno=True) if sys.platform.startswith("linux") else None
+_ACTIVE_CLEANUPS = []
+_HANDLERS_INSTALLED = False
+_CLEANING_UP = False
+
+
+def _set_pdeathsig(parent_pid):
+    if _LIBC is None:
+        return
+    _LIBC.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+    if os.getppid() != parent_pid:
+        os._exit(0)
+
+
+def _socket_path(server):
+    i = 1
+    while i < len(server):
+        arg = server[i]
+        if arg.startswith("-S"):
+            return arg[2:] or (server[i + 1] if i + 1 < len(server) else None)
+        if arg.startswith("-L"):
+            label = arg[2:] or (server[i + 1] if i + 1 < len(server) else "")
+            if label:
+                base = os.environ.get("TMUX_TMPDIR") or "/tmp"
+                return os.path.join(base, "tmux-%d" % os.getuid(), label)
+        i += 1
+    return None
+
+
+def _cleanup_all():
+    global _CLEANING_UP
+    if _CLEANING_UP:
+        return
+    _CLEANING_UP = True
+    try:
+        while _ACTIVE_CLEANUPS:
+            cleanup = _ACTIVE_CLEANUPS.pop()
+            try:
+                cleanup()
+            except BaseException:
+                pass
+    finally:
+        _CLEANING_UP = False
+
+
+def _handle_signal(signum, _frame):
+    _cleanup_all()
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+def _install_cleanup_handlers():
+    global _HANDLERS_INSTALLED
+    if _HANDLERS_INSTALLED:
+        return
+    _HANDLERS_INSTALLED = True
+    atexit.register(_cleanup_all)
+    for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if signum is not None:
+            signal.signal(signum, _handle_signal)
+
+
+def _wait_for_server(server, proc):
+    end = time.monotonic() + 10
+    while True:
+        if proc.poll() is not None:
+            raise RuntimeError("tmux server exited early (%d)" % proc.returncode)
+        p = subprocess.run(
+            server + ["-N", "show-options", "-g", "exit-empty"],
+            capture_output=True,
+            timeout=5,
+        )
+        if p.returncode == 0:
+            return
+        if time.monotonic() >= end:
+            raise RuntimeError("timed out waiting for tmux server: %s" %
+                p.stderr.decode(errors="replace"))
+        time.sleep(0.01)
+
+
+def _start_server_proc(server):
+    parent_pid = os.getpid()
+    preexec = (lambda: _set_pdeathsig(parent_pid)) if _LIBC is not None else None
+    proc = subprocess.Popen(
+        server + ["-D"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        preexec_fn=preexec,
+    )
+    try:
+        _wait_for_server(server, proc)
+    except BaseException:
+        _stop_server_proc(server, proc)
+        raise
+    return proc
+
+
+def _stop_server_proc(server, proc):
+    try:
+        subprocess.run(
+            server + ["-N", "kill-server"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if proc is None:
+        return
+    try:
+        proc.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+        return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        proc.kill()
+        proc.wait(timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    path = _socket_path(server)
+    if path is not None:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def managed_server(server):
+    """Run a foreground tmux server and stop it on exit, signal, or parent death."""
+    _install_cleanup_handlers()
+    proc = None
+    closed = False
+
+    def cleanup():
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        if cleanup in _ACTIVE_CLEANUPS:
+            _ACTIVE_CLEANUPS.remove(cleanup)
+        _stop_server_proc(server, proc)
+
+    _ACTIVE_CLEANUPS.append(cleanup)
+    try:
+        proc = _start_server_proc(server)
+        yield proc
+    finally:
+        cleanup()
 
 
 class Client:
@@ -67,6 +227,8 @@ class ImageTest:
         # Short, unique socket labels also fit macOS's socket path limit.
         self.server = [tmux, "-Lis%d-%d" % (os.getpid(), next(self.serial)),
             "-f/dev/null"]
+        self.server_proc = None
+        self._closed = False
         self.sx = sx
         self.sy = sy
         self.clients = []
@@ -74,7 +236,7 @@ class ImageTest:
 
     def run(self, *args, check=True, input=None):
         """Run a command on this server."""
-        p = subprocess.run(self.server + list(args), capture_output=True,
+        p = subprocess.run(self.server + ["-N"] + list(args), capture_output=True,
             input=input, timeout=10)
         if check and p.returncode != 0:
             raise RuntimeError("%r: %s" % (args, p.stderr.decode()))
@@ -94,9 +256,13 @@ class ImageTest:
 
     def start(self):
         """Start the pane and skip when the server has no image support."""
+        _install_cleanup_handlers()
+        _ACTIVE_CLEANUPS.append(self.close)
+        self.server_proc = _start_server_proc(self.server)
         self.run("new-session", "-d", "-s", "image", "-x", str(self.sx),
             "-y", str(self.sy), "stty raw -echo; "
             "printf '\033]2;READY\007'; exec cat")
+        self.run("set-option", "-g", "exit-empty", "on")
         support = self.run("display-message", "-p", "#{image_support}")
         if support == "0":
             sys.exit(101)
@@ -121,15 +287,17 @@ class ImageTest:
                 features += "@"
         features += ":kittyshm" if kitty_shm else ":kittyshm@"
         self.run("set-option", "-as", "terminal-features", features)
+        parent_pid = os.getpid()
         pid, fd = os.forkpty()
         if pid == 0:
             try:
+                _set_pdeathsig(parent_pid)
                 os.environ.pop("TMUX", None)
                 os.environ["TERM"] = term
                 os.environ["LC_ALL"] = "C.UTF-8" if utf8 else "C"
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH",
                     self.sy, self.sx, self.sx * cw, self.sy * ch))
-                args = self.server + (["-u"] if utf8 else [])
+                args = self.server + ["-N"] + (["-u"] if utf8 else [])
                 os.execv(self.server[0], args +
                     ["attach-session", "-t", "image"])
             finally:
@@ -206,14 +374,34 @@ class ImageTest:
 
     def close(self):
         """Stop the server and reap every attached client."""
-        subprocess.run(["/bin/sh", "-c",
-            '. ./regress-common.inc; stop_server "$@"', "image-test",
-            *self.server], check=True, timeout=15)
-        for client in self.clients:
-            os.close(client.fd)
-            if os.waitpid(client.pid, os.WNOHANG) == (0, 0):
-                os.kill(client.pid, signal.SIGTERM)
-                os.waitpid(client.pid, 0)
+        if self._closed:
+            return
+        self._closed = True
+        if self.close in _ACTIVE_CLEANUPS:
+            _ACTIVE_CLEANUPS.remove(self.close)
+        try:
+            _stop_server_proc(self.server, self.server_proc)
+        finally:
+            self.server_proc = None
+            clients = self.clients
+            self.clients = []
+            for client in clients:
+                try:
+                    os.close(client.fd)
+                except OSError:
+                    pass
+                try:
+                    if os.waitpid(client.pid, os.WNOHANG) == (0, 0):
+                        os.kill(client.pid, signal.SIGTERM)
+                        end = time.monotonic() + 2
+                        while os.waitpid(client.pid, os.WNOHANG) == (0, 0):
+                            if time.monotonic() >= end:
+                                os.kill(client.pid, signal.SIGKILL)
+                                os.waitpid(client.pid, 0)
+                                break
+                            time.sleep(0.01)
+                except OSError:
+                    pass
 
 
 @contextlib.contextmanager
