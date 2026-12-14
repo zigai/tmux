@@ -771,6 +771,78 @@ program_status_count(struct window_pane *wp)
 	return (wp->program_status->count);
 }
 
+/* Restore one serialized record during server reload. */
+int
+program_status_restore_record(struct window_pane *wp, const char *id,
+    enum program_status_state state, const char *kind, int progress,
+    const char *app, const char *title, const char *msg, uint64_t updated)
+{
+	struct program_status		*ps;
+	struct program_status_record	*new;
+	const char			*resolved_kind = NULL;
+	u_int				 i;
+
+	if (id == NULL || (*id != '\0' && program_status_check_id(id) != 0))
+		return (-1);
+	if ((u_int)state >= nitems(program_status_state_names))
+		return (-1);
+	if (progress != -1 && (progress < 0 || progress > 100))
+		return (-1);
+	if (kind != NULL) {
+		if (state != PROGRAM_STATUS_BLOCKED)
+			return (-1);
+		for (i = 0; i < nitems(program_status_kinds); i++) {
+			if (strcmp(kind, program_status_kinds[i]) == 0) {
+				resolved_kind = program_status_kinds[i];
+				break;
+			}
+		}
+		if (resolved_kind == NULL)
+			return (-1);
+	}
+	if (app != NULL && (*app == '\0' ||
+	    strlen(app) > PROGRAM_STATUS_MAX_APP ||
+	    strspn(app, PROGRAM_STATUS_SEGMENT_CHARS) != strlen(app)))
+		return (-1);
+	if (wp == NULL)
+		return (0);
+
+	ps = wp->program_status;
+	if (ps == NULL) {
+		ps = wp->program_status = xcalloc(1, sizeof *ps);
+		ps->wp = wp;
+		RB_INIT(&ps->records);
+		evtimer_set(&ps->timer, program_status_changed_callback, ps);
+	}
+	if (ps->count >= PROGRAM_STATUS_MAX_RECORDS ||
+	    program_status_find(ps, id) != NULL)
+		return (-1);
+
+	new = xcalloc(1, sizeof *new);
+	new->id = xstrdup(id);
+	new->state = state;
+	new->kind = resolved_kind;
+	new->progress = progress;
+	if (app != NULL)
+		new->app = xstrdup(app);
+	if (title != NULL)
+		new->title = xstrdup(title);
+	if (msg != NULL)
+		new->msg = xstrdup(msg);
+	new->updated = updated;
+
+	if (updated > program_status_clock)
+		program_status_clock = updated;
+	if (updated > ps->generation)
+		ps->generation = updated;
+	if (ps->generation == 0)
+		ps->generation = ++program_status_clock;
+
+	RB_INSERT(program_status_records, &ps->records, new);
+	ps->count++;
+	return (0);
+}
+
 /* Get the app of a record, from its nearest ancestor if it has none. */
 const char *
 program_status_app(struct window_pane *wp, struct program_status_record *psr)

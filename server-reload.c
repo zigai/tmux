@@ -119,7 +119,8 @@ enum {
 	RLD_PANE_CMD_LINE,
 	RLD_PANE_CMD_STATUS,
 	RLD_PANE_OPTIONS,
-	RLD_PANE_SCREEN
+	RLD_PANE_SCREEN,
+	RLD_PANE_PROGRAM_STATUS
 };
 
 /* Screen sub-tags. */
@@ -255,6 +256,12 @@ rld_put_u32(struct rld_buf *b, uint32_t v)
 
 static void
 rld_put_i32(struct rld_buf *b, int32_t v)
+{
+	rld_put_bytes(b, &v, sizeof v);
+}
+
+static void
+rld_put_u64(struct rld_buf *b, uint64_t v)
 {
 	rld_put_bytes(b, &v, sizeof v);
 }
@@ -1208,6 +1215,98 @@ rld_read_screen(struct rld_rd *rd, struct screen *s)
 }
 
 static void
+rld_write_program_status(struct rld_buf *dst, struct window_pane *wp)
+{
+	struct rld_buf			 part;
+	struct program_status_record	*psr;
+	u_int				 count;
+	uint8_t				 flags;
+
+	count = program_status_count(wp);
+	if (count == 0)
+		return;
+
+	rld_buf_init(&part);
+	rld_put_u32(&part, count);
+	for (psr = program_status_first(wp); psr != NULL;
+	    psr = program_status_next(wp, psr)) {
+		flags = 0;
+		if (psr->kind != NULL)
+			flags |= 0x1;
+		if (psr->app != NULL)
+			flags |= 0x2;
+		if (psr->title != NULL)
+			flags |= 0x4;
+		if (psr->msg != NULL)
+			flags |= 0x8;
+		rld_put_str(&part, psr->id);
+		rld_put_u8(&part, (uint8_t)psr->state);
+		rld_put_i32(&part, (int32_t)psr->progress);
+		rld_put_u64(&part, psr->updated);
+		rld_put_u8(&part, flags);
+		if (psr->kind != NULL)
+			rld_put_str(&part, psr->kind);
+		if (psr->app != NULL)
+			rld_put_str(&part, psr->app);
+		if (psr->title != NULL)
+			rld_put_str(&part, psr->title);
+		if (psr->msg != NULL)
+			rld_put_str(&part, psr->msg);
+	}
+	rld_put_tlv_buf(dst, RLD_PANE_PROGRAM_STATUS, &part);
+	rld_buf_free(&part);
+}
+
+static int
+rld_read_program_status(struct rld_rd *rd, struct window_pane *wp)
+{
+	uint32_t	 count, i;
+	uint8_t		 state, flags;
+	int32_t		 progress;
+	uint64_t	 updated;
+	char		*id = NULL, *kind = NULL, *app = NULL;
+	char		*title = NULL, *msg = NULL;
+
+	if (rld_get_u32(rd, &count) != 0 || count > 256)
+		return (-1);
+	for (i = 0; i < count; i++) {
+		id = kind = app = title = msg = NULL;
+		if (rld_get_str(rd, &id) != 0 ||
+		    rld_get_u8(rd, &state) != 0 ||
+		    rld_get_i32(rd, &progress) != 0 ||
+		    rld_get_u64(rd, &updated) != 0 ||
+		    rld_get_u8(rd, &flags) != 0 ||
+		    (flags & ~0xf) != 0)
+			goto fail;
+		if ((flags & 0x1) && rld_get_str(rd, &kind) != 0)
+			goto fail;
+		if ((flags & 0x2) && rld_get_str(rd, &app) != 0)
+			goto fail;
+		if ((flags & 0x4) && rld_get_str(rd, &title) != 0)
+			goto fail;
+		if ((flags & 0x8) && rld_get_str(rd, &msg) != 0)
+			goto fail;
+		if (program_status_restore_record(wp, id, state, kind,
+		    progress, app, title, msg, updated) != 0)
+			goto fail;
+		free(id);
+		free(kind);
+		free(app);
+		free(title);
+		free(msg);
+	}
+	return (0);
+
+fail:
+	free(id);
+	free(kind);
+	free(app);
+	free(title);
+	free(msg);
+	return (-1);
+}
+
+static void
 rld_write_pane(struct rld_buf *dst, struct window_pane *wp)
 {
 	struct rld_buf	sub, part;
@@ -1252,6 +1351,7 @@ rld_write_pane(struct rld_buf *dst, struct window_pane *wp)
 
 	rld_write_options(&sub, RLD_PANE_OPTIONS, wp->options);
 	rld_write_screen(&sub, RLD_PANE_SCREEN, &wp->base);
+	rld_write_program_status(&sub, wp);
 
 	rld_put_tlv_buf(dst, RLD_WIN_PANE, &sub);
 	rld_buf_free(&sub);
@@ -1659,6 +1759,10 @@ rld_check_pane(struct rld_rd *rd)
 			if (rld_read_screen(&sub, NULL) != 0)
 				return (-1);
 			have_screen = 1;
+			break;
+		case RLD_PANE_PROGRAM_STATUS:
+			if (rld_read_program_status(&sub, NULL) != 0)
+				return (-1);
 			break;
 		}
 	}
@@ -2255,9 +2359,9 @@ static int
 rld_restore_pane(struct window *w, struct rld_rd *rd,
     struct rld_pane_saved *ps)
 {
-	struct rld_rd		 sub, opt_rd;
+	struct rld_rd		 sub, opt_rd, ps_rd;
 	uint16_t		 tag;
-	int			 rc, have_opt = 0, have_id = 0;
+	int			 rc, have_opt = 0, have_ps = 0, have_id = 0;
 	uint32_t		 id = 0, sx = w->sx, sy = w->sy, pflags = 0;
 	uint32_t		 active_point = 0, argc = 0, i, hlimit;
 	int32_t			 fd = -1, pid = 0, xoff = 0, yoff = 0;
@@ -2269,6 +2373,7 @@ rld_restore_pane(struct window *w, struct rld_rd *rd,
 	memset(ps, 0, sizeof *ps);
 	ps->fd = -1;
 	memset(&opt_rd, 0, sizeof opt_rd);
+	memset(&ps_rd, 0, sizeof ps_rd);
 
 	while ((rc = rld_next_tlv(rd, &tag, &sub)) > 0) {
 		switch (tag) {
@@ -2346,6 +2451,10 @@ rld_restore_pane(struct window *w, struct rld_rd *rd,
 			ps->screen_rd = sub;
 			ps->has_screen = 1;
 			break;
+		case RLD_PANE_PROGRAM_STATUS:
+			ps_rd = sub;
+			have_ps = 1;
+			break;
 		}
 	}
 	if (rc < 0 || !have_id)
@@ -2377,6 +2486,8 @@ rld_restore_pane(struct window *w, struct rld_rd *rd,
 	wp->cmd_status = cmd_status;
 
 	if (have_opt && rld_read_options(&opt_rd, wp->options) != 0)
+		goto fail;
+	if (have_ps && rld_read_program_status(&ps_rd, wp) != 0)
 		goto fail;
 	colour_palette_from_option(&wp->palette, wp->options);
 	style_set_scrollbar_style_from_option(&wp->scrollbar_style,

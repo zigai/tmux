@@ -9,6 +9,7 @@ export PATH TERM
 command -v python3 >/dev/null || exit 101
 
 python3 -B - "$TEST_TMUX" <<'PY'
+import base64
 import os
 import pty
 import select
@@ -102,13 +103,22 @@ try:
     wait_for(lambda: 'READY' in run(sock, 'capture-pane', '-p', '-t', 'main:0.0').stdout,
              msg='initial pane did not become ready')
 
-    # Pane 1: emit 120 scrollback lines including UTF-8 & color, then wait.
-    run(sock, 'split-window', '-t', 'main:0', '-h',
-        'python3 -u -c '
-        '"import sys; '
-        '[print(f\'HIST-{i:03d}-日本語-\\033[31mRED\\033[0m\', flush=True) for i in range(120)]; '
-        'print(\'SCROLL_DONE\', flush=True); '
-        'sys.stdin.read()"')
+    # Pane 1: emit 120 scrollback lines including UTF-8 & color, plus OSC 7501
+    # root + child program status records, then wait for a clear trigger.
+    b64 = lambda s: base64.b64encode(s.encode()).decode()
+    pane1_code = (
+        'import sys\n'
+        'for i in range(120):\n'
+        '    print(f"HIST-{i:03d}-日本語-\\033[31mRED\\033[0m", flush=True)\n'
+        f'sys.stdout.write("\\033]7501;state=idle:app=demo:title={b64("Root Title")}:msg={b64("Ready")}\\033\\\\")\n'
+        f'sys.stdout.write("\\033]7501;state=blocked:id=sub/1:kind=permission:progress=42:title={b64("Need OK")}:msg={b64("Approve edit")}\\033\\\\")\n'
+        'print("SCROLL_DONE", flush=True)\n'
+        'sys.stdin.readline()\n'
+        'sys.stdout.write("\\033]7501;state=clear:id=sub/1\\033\\\\")\n'
+        'print("PS_CLEARED", flush=True)\n'
+        'sys.stdin.read()\n'
+    )
+    run(sock, 'split-window', '-t', 'main:0', '-h', 'python3', '-u', '-c', pane1_code)
     wait_for(lambda: 'SCROLL_DONE' in run(sock, 'capture-pane', '-p', '-t', 'main:0.1').stdout,
              msg='scrollback pane did not finish')
 
@@ -133,13 +143,16 @@ try:
     float_pane = run(sock, 'new-pane', '-t', 'other:0', '-d', '-P', '-F', '#{pane_id}', 'sleep 300').stdout.strip()
     assert run(sock, 'display-message', '-p', '-t', float_pane, '#{pane_floating_flag}').stdout.strip() == '1'
 
-    # Runtime options, env, and paste buffers.
+    # Runtime options, env, paste buffers, and verify OSC 7501 program status.
     run(sock, 'set-option', '-g', '@runtime_global', 'keep-global')
     run(sock, 'set-option', '-t', 'main', '@sess_opt', 'keep-sess')
     run(sock, 'set-option', '-w', '-t', 'main:0', '@win_opt', 'keep-win')
     run(sock, 'set-option', '-p', '-t', 'main:0.0', '@pane_opt', 'keep-pane')
     run(sock, 'set-environment', '-t', 'main', 'RELOAD_ENV', 'hello-env')
     run(sock, 'set-buffer', '-b', 'mybuf', 'paste-payload-123')
+    ps_fmt = '#{G:#{?program_id,#{program_id},.}=#{program_state}/#{program_name}/#{program_kind}/#{program_progress}/#{program_title}/#{program_message}|}'
+    ps_before = run(sock, 'display-message', '-p', '-t', 'main:0.1', ps_fmt).stdout.strip()
+    assert ps_before == '.=idle/demo///Root Title/Ready|sub/1=blocked/demo/permission/42/Need OK/Approve edit|', ps_before
 
     # Attach two real PTY clients (main and other), then enable destroy-unattached on main.
     client_master, client_slave = pty.openpty()
@@ -267,7 +280,7 @@ try:
     main_buf = run(sock, 'capture-pane', '-p', '-t', 'main:altwin').stdout
     assert 'MAIN_BUFFER_LINE' in main_buf, f'saved_grid main buffer lost: {main_buf!r}'
 
-    # Verify config re-source + runtime options + env + paste buffer.
+    # Verify config re-source + runtime options + env + paste buffer + OSC 7501 status.
     assert run(sock, 'show-option', '-gqv', '@from_conf').stdout.strip() == 'v2'
     assert run(sock, 'show-option', '-gqv', '@runtime_global').stdout.strip() == 'keep-global'
     assert run(sock, 'show-option', '-t', 'main', '-qv', '@sess_opt').stdout.strip() == 'keep-sess'
@@ -276,6 +289,10 @@ try:
     assert 'RELOAD_ENV=hello-env' in run(sock, 'show-environment', '-t', 'main', 'RELOAD_ENV').stdout
     assert run(sock, 'show-buffer', '-b', 'mybuf').stdout == 'paste-payload-123'
     assert 'new-binding' in run(sock, 'list-keys', '-T', 'prefix', 'F9').stdout
+    ps_after = run(sock, 'display-message', '-p', '-t', 'main:0.1', ps_fmt).stdout.strip()
+    assert ps_after == ps_before, f'program_status lost across reload: {ps_after!r} != {ps_before!r}'
+    assert run(sock, 'display-message', '-p', '-t', 'main:0.1', '#{pane_program_count}').stdout.strip() == '2'
+    assert run(sock, 'display-message', '-p', '-t', 'main:0.1', '#{pane_program_state}').stdout.strip() == 'blocked'
 
     # Verify new pane creation gets a fresh non-colliding ID and exiting a
     # pre-reload pane is reaped properly via waitpid!
@@ -308,6 +325,13 @@ try:
 
     wait_for(clients_alive_after_inplace, timeout=5.0,
              msg='clients did not survive in-place reload')
+    ps_after2 = run(sock, 'display-message', '-p', '-t', pane1_id_before, ps_fmt).stdout.strip()
+    assert ps_after2 == ps_before, f'program_status lost across 2nd reload: {ps_after2!r}'
+    run(sock, 'send-keys', '-t', pane1_id_before, 'clear', 'Enter')
+    wait_for(lambda: 'PS_CLEARED' in run(sock, 'capture-pane', '-p', '-t', pane1_id_before).stdout,
+             msg='pane 1 did not emit post-reload OSC 7501 clear')
+    assert run(sock, 'display-message', '-p', '-t', pane1_id_before, '#{pane_program_count}').stdout.strip() == '1'
+    assert run(sock, 'display-message', '-p', '-t', pane1_id_before, '#{pane_program_state}').stdout.strip() == 'idle'
 
 finally:
     for cp in (client_proc, client2_proc, cc_proc):

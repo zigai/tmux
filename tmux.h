@@ -4978,6 +4978,9 @@ struct program_status_record *program_status_first(struct window_pane *);
 struct program_status_record *program_status_next(struct window_pane *,
 		     struct program_status_record *);
 u_int		 program_status_count(struct window_pane *);
+int		 program_status_restore_record(struct window_pane *,
+		     const char *, enum program_status_state, const char *,
+		     int, const char *, const char *, const char *, uint64_t);
 const char	*program_status_app(struct window_pane *,
 		     struct program_status_record *);
 int		 program_status_pane_state(struct window_pane *);
