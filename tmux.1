@@ -6308,6 +6308,37 @@ Windows that have been silent for the interval are highlighted in the
 status line.
 An interval of zero disables the monitoring.
 .Pp
+.It Xo Ic mouse\-selection
+.Op Cm off | alternate | on
+.Xc
+Choose whether
+.Nm
+handles mouse selection in panes where the application has enabled mouse
+reporting.
+If set to
+.Cm off
+(the default), the application receives all mouse events.
+If set to
+.Cm on ,
+dragging with the left button, double clicks and triple clicks select text in
+copy mode, while single clicks and the mouse wheel are still sent to the
+application.
+A left button press is held until the button is released, when it is sent as a
+normal click, or until a drag starts, when it is discarded.
+If set to
+.Cm alternate ,
+this applies only while the pane is on the alternate screen.
+The option has no effect on a pane in a mode or on a modal pane, and may also be
+set as a pane option.
+Selection relies on the
+.Ic MouseDrag1Pane ,
+.Ic DoubleClick1Pane
+and
+.Ic TripleClick1Pane
+key bindings checking the
+.Ql mouse_selection
+format variable, as the default bindings do.
+.Pp
 .It Ic other\-pane\-height Ar height
 Set the height of the other panes (not the main pane) in the
 .Cm main\-horizontal
@@ -7814,6 +7845,7 @@ The following variables are available, where appropriate:
 .It Li "mouse_button_flag" Ta "" Ta "Pane mouse button flag"
 .It Li "mouse_hyperlink" Ta "" Ta "Hyperlink under mouse, if any"
 .It Li "mouse_line" Ta "" Ta "Line under mouse, if any"
+.It Li "mouse_selection" Ta "" Ta "1 if mouse\-selection is active for the pane"
 .It Li "mouse_sgr_flag" Ta "" Ta "Pane mouse SGR flag"
 .It Li "mouse_standard_flag" Ta "" Ta "Pane mouse standard flag"
 .It Li "mouse_status_line" Ta "" Ta "Status line on which mouse event took place"

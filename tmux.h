@@ -67,6 +67,7 @@ struct json_node;
 struct menu_data;
 struct mode_tree_data;
 struct mouse_event;
+struct mouse_select;
 struct options;
 struct options_array_item;
 struct options_entry;
@@ -2441,6 +2442,7 @@ struct client {
 	struct event		 exit_timer;
 	u_int			 click_button;
 	struct mouse_event	 click_event;
+	struct mouse_select	*mouse_select;
 
 	struct status_line	 status;
 	struct side_status_line	 side_status;
@@ -4205,6 +4207,14 @@ int	 mode_tree_has_prompt(struct mode_tree_data *);
 struct cmdq_item *mode_tree_run_command(struct client *,
 	     struct cmd_find_state *, const char *, const char *,
 	     struct cmdq_item *);
+
+/* mouse-select.c */
+int	 mouse_select_active(struct window_pane *);
+int	 mouse_select_handle(struct client *, struct window_pane *, key_code,
+	     struct mouse_event *);
+int	 mouse_select_clear(struct client *);
+void	 mouse_select_cancel_pane(struct window_pane *);
+void	 mouse_select_free(struct client *);
 
 /* window-buffer.c */
 extern const struct window_mode window_buffer_mode;

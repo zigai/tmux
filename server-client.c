@@ -506,6 +506,7 @@ server_client_lost(struct client *c)
 	status_free(c);
 	status_side_free(c);
 	input_cancel_requests(c);
+	mouse_select_free(c);
 
 	free(c->title);
 	free(c->path);
@@ -1842,6 +1843,10 @@ server_client_key_callback(struct cmdq_item *item, void *data)
 		goto out;
 
 	wl = s->curw;
+
+	/* The release may never arrive after focus is lost. */
+	if (key == KEYC_FOCUS_OUT)
+		mouse_select_clear(c);
 
 	/* Update the activity timer. */
 	memcpy(&c->last_activity_time, &c->activity_time,
@@ -3682,6 +3687,7 @@ server_client_remove_pane(struct window_pane *wp)
 {
 	struct client			*c;
 
+	mouse_select_cancel_pane(wp);
 	TAILQ_FOREACH(c, &clients, entry) {
 		if (c->tty.mouse_last_pane == (int)wp->id) {
 			c->tty.mouse_last_pane = -1;

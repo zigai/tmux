@@ -194,6 +194,7 @@ dist_tmux_SOURCES = \
 	menu.c \
 	mode-tree.c \
 	monitor.c \
+	mouse-select.c \
 	names.c \
 	options-table.c \
 	options.c \

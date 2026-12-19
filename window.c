@@ -1876,6 +1876,7 @@ window_pane_set_mode(struct window_pane *wp, struct window_pane *swp,
 	}
 	wme->kill = args != NULL ? args_has(args, 'k') : 0;
 	wp->screen = wme->screen;
+	mouse_select_cancel_pane(wp);
 
 	wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR|PANE_CHANGED);
 	if (mode == &window_copy_mode)
@@ -2223,6 +2224,10 @@ window_pane_key(struct window_pane *wp, struct client *c, struct session *s,
 	if (wp->fd == -1 || wp->flags & PANE_INPUTOFF)
 		return (0);
 
+	if (KEYC_IS_MOUSE(key) &&
+	    c != NULL &&
+	    mouse_select_handle(c, wp, key, m))
+		return (0);
 	if (input_key_pane(wp, key, m) != 0)
 		return (-1);
 
