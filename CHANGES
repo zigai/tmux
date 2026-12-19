@@ -64,6 +64,10 @@ CHANGES FROM 3.8a TO 3.9
   according to the pointer-shape and copy-mode-pointer-shape options on
   terminals which support it (Morten M Neergaard, issue 5918).
 
+* A new mouse-selection option and mouse_selection format let tmux handle drag
+  and multiple click selection in panes with mouse reporting enabled while
+  still forwarding the wheel and single clicks.
+
 * An ambiguous-width option now controls whether East Asian ambiguous width
   characters occupy one or two columns (issue 5942).
 

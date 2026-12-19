@@ -522,6 +522,7 @@ server_client_lost(struct client *c)
 	status_side_free(c);
 	input_cancel_requests(c);
 	kitty_clipboard_client_lost(c);
+	mouse_select_free(c);
 
 	free(c->title);
 	free(c->path);
@@ -2047,6 +2048,7 @@ server_client_key_callback(struct cmdq_item *item, void *data)
 	uint64_t			 flags, prefix_delay;
 	struct cmd_find_state		 fs;
 	key_code			 key0, plain, prefix, prefix2;
+	int				 withheld;
 
 	if (ec != NULL)
 		c = ec;
@@ -2087,8 +2089,10 @@ server_client_key_callback(struct cmdq_item *item, void *data)
 		release_event.sgr_type = 'm';
 		if (c->tty.mouse_button_pressed != 0)
 			release_event.sgr_b = c->tty.mouse_button_pressed - 1;
+		withheld = mouse_select_clear(c);
 		wp = window_pane_find_by_id(c->tty.mouse_capture_pane);
-		if (wp != NULL)
+		if (wp != NULL &&
+		    (!withheld || release_event.sgr_b != MOUSE_BUTTON_1))
 			input_key_mouse_release(wp, release_event.sgr_b);
 		if (c->tty.mouse_drag_release != NULL)
 			c->tty.mouse_drag_release(c, &release_event);
@@ -4072,6 +4076,7 @@ server_client_remove_pane(struct window_pane *wp)
 {
 	struct client			*c;
 
+	mouse_select_cancel_pane(wp);
 	TAILQ_FOREACH(c, &clients, entry) {
 		if (c->tty.mouse_last_pane == (int)wp->id) {
 			c->tty.mouse_last_pane = -1;

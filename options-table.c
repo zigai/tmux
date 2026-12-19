@@ -70,6 +70,9 @@ static const char *options_table_copy_cursor_style_list[] = {
 	"inherit", "default", "blinking-block", "block", "blinking-underline",
 	"underline", "blinking-bar", "bar", NULL
 };
+static const char *options_table_mouse_selection_list[] = {
+	"off", "alternate", "on", NULL
+};
 static const char *options_table_pane_scrollbars_list[] = {
 	"off", "modal", "on", "auto-hide", NULL
 };
@@ -1766,6 +1769,16 @@ const struct options_table_entry options_table[] = {
 	  .text = "Time after which an alert is triggered by silence. "
 		  "Zero means no alert."
 
+	},
+
+	{ .name = "mouse-selection",
+	  .type = OPTIONS_TABLE_CHOICE,
+	  .scope = OPTIONS_TABLE_WINDOW|OPTIONS_TABLE_PANE,
+	  .choices = options_table_mouse_selection_list,
+	  .default_num = 0,
+	  .text = "Whether tmux intercepts left-button drags and multi-clicks "
+		  "for copy mode while forwarding wheel and single clicks to "
+		  "mouse-reporting panes."
 	},
 
 	{ .name = "other-pane-height",

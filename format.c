@@ -2177,6 +2177,18 @@ format_cb_mouse_pane(struct format_tree *ft)
 	return (NULL);
 }
 
+/* Callback for mouse_selection. */
+static void *
+format_cb_mouse_selection(struct format_tree *ft)
+{
+	if (ft->wp != NULL) {
+		if (mouse_select_active(ft->wp))
+			return (xstrdup("1"));
+		return (xstrdup("0"));
+	}
+	return (NULL);
+}
+
 /* Callback for mouse_sgr_flag. */
 static void *
 format_cb_mouse_sgr_flag(struct format_tree *ft)
@@ -4170,6 +4182,9 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "mouse_range_name", FORMAT_TABLE_STRING,
 	  format_cb_mouse_range_name
+	},
+	{ "mouse_selection", FORMAT_TABLE_STRING,
+	  format_cb_mouse_selection
 	},
 	{ "mouse_sgr_flag", FORMAT_TABLE_STRING,
 	  format_cb_mouse_sgr_flag
