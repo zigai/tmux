@@ -99,72 +99,8 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  build-macos:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-          persist-credentials: false
-      - name: Validate fork tag
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+([a-z]|\.[0-9]+)?-zigai\.[1-9][0-9]*$ ]]
-      - name: Install build dependencies
-        run: |
-          brew install autoconf automake bison libevent libpng make ncurses utf8proc pkg-config
-      - name: Build binary
-        run: |
-          sh autogen.sh
-          LIBEVENT_PREFIX="$(brew --prefix libevent)"
-          LIBPNG_PREFIX="$(brew --prefix libpng)"
-          UTF8PROC_PREFIX="$(brew --prefix utf8proc)"
-          NCURSES_PREFIX="$(brew --prefix ncurses)"
-          ./configure \
-            --enable-images \
-            --enable-utf8proc \
-            --disable-debug \
-            LIBEVENT_CORE_CFLAGS="-I${LIBEVENT_PREFIX}/include" \
-            LIBEVENT_CORE_LIBS="${LIBEVENT_PREFIX}/lib/libevent_core.a" \
-            LIBTINFOW_CFLAGS="-I${NCURSES_PREFIX}/include -I${NCURSES_PREFIX}/include/ncursesw" \
-            LIBTINFOW_LIBS="${NCURSES_PREFIX}/lib/libncursesw.a" \
-            LIBPNG_CFLAGS="-I${LIBPNG_PREFIX}/include" \
-            LIBPNG_LIBS="${LIBPNG_PREFIX}/lib/libpng16.a -lz" \
-            LIBUTF8PROC_CFLAGS="-I${UTF8PROC_PREFIX}/include" \
-            LIBUTF8PROC_LIBS="${UTF8PROC_PREFIX}/lib/libutf8proc.a"
-          gmake -j"$(sysctl -n hw.ncpu)"
-          strip -x tmux
-      - name: Verify and archive
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          file tmux | tee file.txt
-          grep -q 'arm64' file.txt
-          otool -L tmux | tail -n +2 | awk '{print $1}' | tee needed.txt
-          if grep -Ev '^(/usr/lib/|/System/Library/)' needed.txt; then exit 1; fi
-          ./tmux -V
-          ./tmux -L smoke -f /dev/null new-session -d -s smoke 'printf READY; sleep 5'
-          trap './tmux -L smoke kill-server || true' EXIT
-          for _ in $(seq 1 20); do
-            if ./tmux -L smoke capture-pane -t smoke -p | grep -q READY; then
-              break
-            fi
-            sleep 0.1
-          done
-          ./tmux -L smoke capture-pane -t smoke -p | grep -q READY
-          ./tmux -L smoke kill-server
-          trap - EXIT
-          mkdir -p dist
-          tar -czf "dist/tmux_${TAG#v}_darwin_arm64.tar.gz" tmux tmux.1 COPYING
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: darwin-arm64
-          path: dist/*.tar.gz
-          if-no-files-found: error
-
   release:
-    needs: [build-linux, build-macos]
+    needs: build-linux
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -189,10 +125,16 @@ jobs:
           python3 .github/scripts/release-notes.py "$TAG" > notes.md
           gh release create "$TAG" dist/*.tar.gz dist/checksums.txt \
             --verify-tag --title "tmux $TAG" --notes-file notes.md --latest
-      - name: Upload assets to existing release
+      - name: Publish or update release via dispatch
         if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
-          gh release upload "$TAG" dist/*.tar.gz dist/checksums.txt --clobber
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz dist/checksums.txt --clobber
+          else
+            python3 .github/scripts/release-notes.py "$TAG" > notes.md
+            gh release create "$TAG" dist/*.tar.gz dist/checksums.txt \
+              --verify-tag --title "tmux $TAG" --notes-file notes.md --latest
+          fi
