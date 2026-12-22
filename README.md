@@ -49,12 +49,6 @@ Per-pane Kitty color control forwarding and automatic restoration across detach,
 
 ![Per-pane OSC 21 dynamic dark and light themes side by side in split tmux panes](assets/dynamic-colors.png)
 
-### Command output selection (`capture-pane -O`)
-
-Selects and captures individual [OSC 133](https://iterm2.com/documentation-escape-codes.html) command output blocks in copy mode and `capture-pane` without shell prompts.
-
-![Selecting and capturing individual OSC 133 command output blocks side by side with capture-pane -O](assets/output-select.png)
-
 ## More features
 
 ### Terminal protocols
@@ -74,6 +68,7 @@ Selects and captures individual [OSC 133](https://iterm2.com/documentation-escap
 
 ### Server and automation
 
+- **Command output selection (`capture-pane -O`).** Selects and captures individual [OSC 133](https://iterm2.com/documentation-escape-codes.html) command output blocks in copy mode and `capture-pane` without shell prompts.
 - **In-place server reload (`reload-server`).** Replaces the running tmux server binary in place while preserving panes, shells, attached clients, and OSC 7501 program status.
 - **Pane command prefix (`pane-command-prefix`).** Prepends a launcher command such as `systemd-run --user --scope` to new and respawned panes.
 - **Hooks, control-mode lifecycle, and routing tokens.** Adds the `pane-alternate-screen-changed` hook, opt-in client lifecycle events for control clients, and per-client routing tokens.
