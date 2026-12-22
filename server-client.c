@@ -216,7 +216,7 @@ server_client_create(int fd)
 	setblocking(fd, 0);
 
 	c = xcalloc(1, sizeof *c);
-	arc4random_buf(token, sizeof token);
+	evutil_secure_rng_get_bytes(token, sizeof token);
 	for (i = 0; i < sizeof token; i++) {
 		c->routing_token[i * 2] = hex[token[i] >> 4];
 		c->routing_token[i * 2 + 1] = hex[token[i] & 0xf];
